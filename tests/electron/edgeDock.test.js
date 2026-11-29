@@ -224,6 +224,7 @@ test('reopening hides the previous reading before a delayed placement acknowledg
     const pluginContent = null, bubbleSizeObserver = null;
     const cardDom = { reconcile: (_previous, next) => next }, pendingResetSnapshots = new WeakMap();
     let observedPluginCard = null;
+    const detachedSpendTooltip = null;
     ${commitSource}
     ${renderSource}
     return renderBubble;
@@ -277,6 +278,7 @@ test('a no-cell payload unmounts committed and staged plugin cards and removes t
   const { renderBubble, observed } = Function('deps', `
     const window = { TokenMonitorCardLayout: deps.cardLayoutApi };
     const { root, contentLayer, stagingLayer, pluginHost, pluginContent, bubbleSizeObserver } = deps;
+    const detachedSpendTooltip = null;
     let observedPluginCard = deps.card;
     const clearCardSwitch = () => {};
     ${source}
@@ -2410,7 +2412,7 @@ test('a provider with nothing to report still carries its accounts to the matche
   const [codex] = buildEdgeDockCells(stats, {
     items: [{ type: 'limit', provider: 'codex', showUsage: true }]
   });
-  assert.equal(codex.accounts.length, 0);
+  assert.deepEqual(codex.accounts.map((account) => account.accountKey), ['sha256:a'], 'the card names the failing account');
   assert.deepEqual(codex.subscriptionAccounts.map((account) => account.accountKey), ['sha256:a']);
 });
 
@@ -2728,16 +2730,30 @@ test('a dragged usage item keeps its place in the saved order', () => {
 });
 
 test('derived periods read History totals and stay unknown until they arrive', () => {
-  const items = [{ type: 'stat', metric: 'last7' }, { type: 'stat', metric: 'allTime' }];
+  const { DERIVED_PERIODS, USAGE_PERIODS } = require('../../src/electron/renderer/edgeDock/items');
+  const { PERIOD_TAB_OPTIONS } = require('../../src/electron/renderer/fixedPeriodRanges');
+  const { MESSAGES } = require('../../src/electron/renderer/i18n');
+  assert.deepEqual([...USAGE_PERIODS].sort(), [...PERIOD_TAB_OPTIONS].sort());
+  assert.deepEqual(DERIVED_PERIODS, ['yesterday', 'week', 'last7', 'last30']);
+  for (const [locale, messages] of Object.entries(MESSAGES)) {
+    assert.ok(messages['edgeDock.period.yesterday']?.trim(), `${locale} missing edgeDock.period.yesterday`);
+    assert.ok(messages['edgeDock.periodShort.yesterday']?.trim(), `${locale} missing edgeDock.periodShort.yesterday`);
+  }
+  const items = [{ type: 'stat', metric: 'yesterday' }, { type: 'stat', metric: 'last7' }, { type: 'stat', metric: 'allTime' }];
   const stats = { periods: { allTime: { totalTokens: 5, costUsd: 1, clients: { codex: 5 } } } };
-  const [pending, total] = buildEdgeDockCells(stats, { items });
+  const [pendingYesterday, pending, total] = buildEdgeDockCells(stats, { items });
+  assert.equal(pendingYesterday.available, false);
   assert.equal(pending.available, false);
   assert.equal(pending.totalTokens, null);
   assert.equal(total.available, true);
-  const [ready] = buildEdgeDockCells(stats, {
+  const [readyYesterday, ready] = buildEdgeDockCells(stats, {
     items,
-    derivedPeriods: { last7: { totalTokens: 70, costUsd: 7, clients: { claude: 70 }, clientCosts: { claude: 7 } } }
+    derivedPeriods: {
+      yesterday: { totalTokens: 25, costUsd: 2.5, clients: { codex: 25 }, clientCosts: { codex: 2.5 } },
+      last7: { totalTokens: 70, costUsd: 7, clients: { claude: 70 }, clientCosts: { claude: 7 } }
+    }
   });
+  assert.equal(readyYesterday.totalTokens, 25);
   assert.equal(ready.totalTokens, 70);
   assert.deepEqual(ready.clients.map((client) => client.client), ['claude']);
 });
@@ -3063,6 +3079,17 @@ test('Notch detail can retain aggregate failures without changing rail visibilit
 });
 
 
+
+test('a rail card with nothing to report lists its failing accounts instead of going blank', () => {
+  const signedOut = { provider: 'qoder', status: 'notConfigured', accountKey: 'signed-out', windows: [] };
+  const hidden = { provider: 'qoder', status: 'error', accountKey: 'hidden', windows: [] };
+  const stats = { limits: { providers: [signedOut, hidden] } };
+  const cell = buildEdgeDockCells(stats, { items: [{ type: 'limit', provider: 'qoder', hiddenAccounts: ['hidden'] }] })[0];
+  assert.deepEqual(cell.accounts.map((a) => a.accountKey), ['signed-out']);
+  assert.equal(cell.status, 'error');
+  assert.equal(cell.remainingPercent, null);
+  assert.deepEqual(buildEdgeDockCells({ limits: { providers: [] } }, { items: [{ type: 'limit', provider: 'qoder' }] })[0].accounts, []);
+});
 
 test('recent cards project only selected display rows while aliases and cross-client children precede caps', (t) => {
   const now = Date.parse('2026-10-11T12:00:00Z');
@@ -3619,6 +3646,7 @@ for (const kind of ['provider', 'stat']) {
         const pluginContent = null, bubbleSizeObserver = null;
         let observedPluginCard = null;
         const providerCard = cell => el('section', 'edge-dock-card', cell.id), statCard = providerCard;
+        const detachedSpendTooltip = null;
         ${pluginSource}
         ${source}
         return { renderBubble };
@@ -3666,14 +3694,16 @@ for (const kind of ['provider', 'stat']) {
 }
 
 test('detail tooltip flipping uses the painted card top in CSS pixels', () => {
+  const { detailTooltipOpensBelow } = require('../../src/electron/renderer/limits/windowsView');
   const source = fs.readFileSync(path.join(rendererDir, 'limits/windowsView.js'), 'utf8');
   const body = source.slice(source.indexOf('function attachLimitDetailTooltip('), source.indexOf('// Entries are rows'));
   for (const zoom of [1, 1.25]) {
     for (const cardY of [0, 400]) {
       for (const triggerY of [50, 150]) {
         const events = {}, flips = [];
-        const attach = Function('deps', 'tooltipHost', 'positionCenteredDetailTooltip', `let tooltipAnchorSeq = 0; ${body}; return attachLimitDetailTooltip;`)(
-          { tooltipTop: () => cardY / zoom }, { markOpened() {}, release() {} }, () => {});
+        const attach = Function('deps', 'tooltipHost', 'positionCenteredDetailTooltip', 'detailTooltipOpensBelow',
+          `let tooltipAnchorSeq = 0; ${body}; return attachLimitDetailTooltip;`)(
+          { tooltipTop: () => cardY / zoom }, { markOpened() {}, release() {} }, () => {}, detailTooltipOpensBelow);
         const wrap = { setAttribute() {}, style: { setProperty() {} }, classList: { add() {} }, isConnected: true,
           getBoundingClientRect: () => ({ top: (cardY + triggerY) / zoom }), addEventListener: (name, fn) => { events[name] = fn; } };
         const tooltip = { style: { setProperty() {} }, setAttribute() {}, childElementCount: 1, offsetHeight: 120 / zoom,
@@ -3685,6 +3715,28 @@ test('detail tooltip flipping uses the painted card top in CSS pixels', () => {
   }
 });
 
+
+test('an open spend tooltip moves to a popup when the card shrinks without changing its entries', () => {
+  const dock = readRendererFile(path.join('edgeDock', 'dock.js'));
+  const source = dock.slice(dock.indexOf('function cardTooltipTop()'), dock.indexOf('function createCardWindowsView('));
+  const entries = [['Week', '$1.44']];
+  const payload = { cell: { id: 'thirdparty' }, shape: { contentBounds: { y: 0, height: 150 } } };
+  const shown = [];
+  const spend = Function('state', 'surface', 'bridge', 'document', 'window', 'getComputedStyle',
+    `${source}; return detachedSpendTooltip;`)(
+    { payload }, 'bubble', { showSpendTooltip: value => shown.push(value), hideSpendTooltip() {} },
+    { documentElement: { clientWidth: 280 } }, { TokenMonitorDomReconcile: { data: () => entries } }, () => ({}));
+  const anchor = { getBoundingClientRect: () => ({ x: 150, y: 60, width: 14, height: 14 }) };
+  const tooltip = {
+    getBoundingClientRect: () => ({ top: 80, bottom: 120, left: 100, right: 160 }),
+    classList: { contains: () => true }
+  };
+  const measure = () => spend.openIfClipped(anchor, tooltip, entries, false, measure);
+  assert.equal(measure(), false);
+  payload.shape.contentBounds.height = 110;
+  spend.sync({ contains: node => node === anchor });
+  assert.deepEqual(shown.map(value => value.entries), [entries]);
+});
 
 test('a fixed third-party headline keeps sibling accounts in the card and never switches on failure', () => {
   const money = (accountKey, amount, extra = {}) => provider('thirdparty', {
