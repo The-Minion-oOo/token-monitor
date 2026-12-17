@@ -1,6 +1,7 @@
 'use strict';
 
 const path = require('node:path');
+const { devinCliDbDirs, devinDesktopAcpDirs } = require('./providers/devin/paths');
 
 // WSL discovery markers are home-relative Linux paths in scan order. A hostCheckId
 // marks only sources where the same path is a host directory on every platform;
@@ -46,6 +47,7 @@ const SOURCE_MARKERS = [
   // The CLI parse-local root belongs to the tracked Antigravity umbrella id.
   { marker: '.gemini/antigravity-cli/conversations', client: 'antigravity' },
   { marker: '.gemini/antigravity/conversations', client: 'antigravity' },
+  { marker: '.gemini/antigravity-insiders/conversations', client: 'antigravity' },
   // Default Linux home only. Host paths resolve GEMINI_CLI_HOME in clientSources.js.
   { marker: '.gemini/tmp', client: 'gemini' },
   { marker: '.config/Code/User/globalStorage/saoudrizwan.claude-dev/tasks', client: 'cline' },
@@ -88,12 +90,10 @@ const SOURCE_MARKERS = [
   { marker: '.proma-dev/sdk-config/projects', client: 'proma' },
   { marker: '.lmstudio/server-logs', client: 'lmstudio' },
   { marker: '.unsloth/studio/studio.db', client: 'unsloth' },
-  { marker: '.local/share/devin/cli/sessions.db', client: 'devin' },
-  { marker: 'AppData/Roaming/devin/cli/sessions.db', client: 'devin' },
-  { marker: '.config/Devin/User/acp-events', client: 'devin' },
-  { marker: '.config/devin/User/acp-events', client: 'devin' },
-  { marker: 'AppData/Roaming/Devin/User/acp-events', client: 'devin' },
-  { marker: 'Library/Application Support/Devin/User/acp-events', client: 'devin' },
+  ...devinCliDbDirs().flatMap(dir => ['sessions.db', 'sessions'].map(name => ({
+    marker: `${dir}/${name}`, client: 'devin'
+  }))),
+  ...devinDesktopAcpDirs().map(marker => ({ marker, client: 'devin' })),
   { marker: '.fx/sessions', client: 'fx', hostCheckId: 'fx-sessions' },
   { marker: '.minimax/v2/sessions', client: 'mcode' },
   { marker: '.mavis/v2/sessions', client: 'mcode' },

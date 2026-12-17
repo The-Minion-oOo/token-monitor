@@ -35,7 +35,7 @@
   // `portableAccountKey: true` keeps configured accounts separate across devices.
   // Omit it for device-local credential identities that collapse by provider.
   const LIMIT_PROVIDER_CATALOG = Object.freeze([
-    { id: 'claude', portableAccountKey: true, label: 'Claude', settingsLabel: 'Claude Code' },
+    { id: 'claude', portableAccountKey: true, label: 'Claude' },
     { id: 'codex', portableAccountKey: true, label: 'Codex' },
     { id: 'opencode', portableAccountKey: true, label: 'OpenCode' },
     { id: 'cursor', portableAccountKey: true, label: 'Cursor' },
@@ -60,6 +60,7 @@
     { id: 'devin', label: 'Devin' },
     { id: 'minimax', label: 'Minimax' },
     { id: 'mistral', label: 'Mistral' },
+    { id: 'gemini', label: 'Gemini' },
     { id: 'typesafe', label: 'TypeSafe' },
     { id: 'openrouter', portableAccountKey: true, label: 'OpenRouter' },
     // Keys come from AK/SK and region; distinct keys preserve the Coding/Agent plan split.
@@ -137,6 +138,10 @@
 
   const PLUGIN_LIMIT_MODULE_ID = /^plugin:[a-z0-9][a-z0-9-]{1,39}:[a-z][a-z0-9-]{0,31}$/;
 
+  function supportsManualPlanLabel(row) {
+    return row?.provider === 'antigravity' && row.source === 'cli' && Boolean(row.accountKey);
+  }
+
   return {
     PLUGIN_LIMIT_MODULE_ID,
     isPluginLimitModuleId: value => typeof value === 'string' && PLUGIN_LIMIT_MODULE_ID.test(value),
@@ -146,6 +151,7 @@
     LIMIT_WINDOW_METRICS,
     VALID_LIMIT_WINDOW_METRICS,
     limitProviderForClient,
-    limitProvidersForDetectedClients
+    limitProvidersForDetectedClients,
+    supportsManualPlanLabel
   };
 });

@@ -23,8 +23,8 @@ contextBridge.exposeInMainWorld('tokenMonitor', {
   // await, and it can fail in ways a settings write cannot.
   saveSubscriptions: (subscriptions, base) => ipcRenderer.invoke('subscriptions:save', subscriptions, base),
   // Records this device held before it joined a hub that already had a list.
-  adoptOrphanedSubscriptions: () => ipcRenderer.invoke('subscriptions:adoptOrphans'),
-  discardOrphanedSubscriptions: () => ipcRenderer.invoke('subscriptions:discardOrphans'),
+  adoptOrphanedSubscriptions: (hub) => ipcRenderer.invoke('subscriptions:adoptOrphans', hub),
+  discardOrphanedSubscriptions: (hub) => ipcRenderer.invoke('subscriptions:discardOrphans', hub),
   clearSessionUsageArchive: () => ipcRenderer.invoke('sessionUsageArchive:clear'),
   lookupModelPricing: (modelId) => ipcRenderer.invoke('pricing:lookup', modelId),
   previewAppearance: (patch) => ipcRenderer.invoke('appearance:preview', patch),
@@ -37,6 +37,7 @@ contextBridge.exposeInMainWorld('tokenMonitor', {
     ipcRenderer.on('appearance:nativeMaterial', listener);
     return () => ipcRenderer.removeListener('appearance:nativeMaterial', listener);
   },
+  scanFullUsage: () => ipcRenderer.invoke('usage:fullScan'),
   getStats: (options) => ipcRenderer.invoke('stats:get', options),
   deleteDevice: (deviceId) => ipcRenderer.invoke('devices:delete', deviceId),
   getAllTimeSessions: (snapshotId) => ipcRenderer.invoke('stats:allTimeSessions', snapshotId),
@@ -49,6 +50,11 @@ contextBridge.exposeInMainWorld('tokenMonitor', {
   openDashboard: () => ipcRenderer.invoke('dashboard:open'),
   getDashboardHistory: (options) => ipcRenderer.invoke('dashboard:getHistory', options),
   getSyncedFixedPeriod: (...args) => ipcRenderer.invoke('stats:fixedPeriod', ...args),
+  onDashboardLiveRates: (callback) => {
+    const listener = (_event, readings) => { try { callback(readings); } catch (_) {} };
+    ipcRenderer.on('dashboard:liveRates', listener);
+    return () => ipcRenderer.removeListener('dashboard:liveRates', listener);
+  },
   onDashboardHistoryChanged: (callback) => {
     const listener = () => { try { callback(); } catch (_) {} };
     ipcRenderer.on('dashboard:historyChanged', listener);
@@ -81,6 +87,11 @@ contextBridge.exposeInMainWorld('tokenMonitor', {
     const listener = (_event, payload) => { try { callback(payload); } catch (_) {} };
     ipcRenderer.on('stats:push', listener);
     return () => ipcRenderer.removeListener('stats:push', listener);
+  },
+  onLiveTokenRatePush: (callback) => {
+    const listener = (_event, payload) => { try { callback(payload); } catch (_) {} };
+    ipcRenderer.on('liveRate:push', listener);
+    return () => ipcRenderer.removeListener('liveRate:push', listener);
   },
   onWindowVisibilityPush: (callback) => {
     const listener = (_event, visible) => { try { callback(Boolean(visible)); } catch (_) {} };
@@ -180,6 +191,7 @@ contextBridge.exposeInMainWorld('tokenMonitor', {
   installAppUpdate: () => ipcRenderer.invoke('appUpdate:install'),
   dismissAppUpdate: (version) => ipcRenderer.invoke('appUpdate:dismiss', version),
   expandFloatingBubble: () => ipcRenderer.invoke('floatingBubble:expand'),
+  dragWindowsBubble: (offset) => ipcRenderer.invoke('floatingBubble:dragWindows', offset),
   moveFloatingBubble: (delta) => ipcRenderer.invoke('floatingBubble:move', delta),
   signalContentReady: () => ipcRenderer.send('window:contentReady'),
   signalAppearanceReady: () => ipcRenderer.send('window:appearanceReady'),
@@ -197,8 +209,20 @@ contextBridge.exposeInMainWorld('tokenMonitor', {
     ipcRenderer.on('appUpdate:push', listener);
     return () => ipcRenderer.removeListener('appUpdate:push', listener);
   },
-  setTrayIcons: (icons) => ipcRenderer.invoke('tray:setIcons', icons),
+  /**
+   * @param {Record<string, string | null>} icons PNG data URLs keyed by icon ID, or null to clear a mark.
+   * @param {boolean} [unbadged] True only for standalone marks drawn without a badge.
+   * @returns {Promise<boolean>} Whether main accepted the delivery.
+   */
+  setTrayIcons: (icons, unbadged) => ipcRenderer.invoke('tray:setIcons', icons, unbadged),
   cursor: {
+    onAccounts: callback => {
+      const handler = () => callback();
+      ipcRenderer.on('cursor:accounts', handler);
+      return () => ipcRenderer.removeListener('cursor:accounts', handler);
+    },
+    isKeychainEnabled: () => ipcRenderer.invoke('cursor:isKeychainEnabled'),
+    setKeychainEnabled: enabled => ipcRenderer.invoke('cursor:setKeychainEnabled', enabled),
     loginManual: (token) => ipcRenderer.invoke('cursor:loginManual', token),
     setAccountEnabled: (accountId, enabled) => ipcRenderer.invoke('cursor:setAccountEnabled', accountId, enabled),
     logout: (accountId) => ipcRenderer.invoke('cursor:logout', accountId),
@@ -324,6 +348,8 @@ contextBridge.exposeInMainWorld('tokenMonitor', {
     place: (ref, surface, placed) => ipcRenderer.invoke('plugins:place', { ref, surface, placed }),
     skins: () => ipcRenderer.invoke('plugins:skins'),
     views: (surface) => ipcRenderer.invoke('plugins:views', { surface }),
+    dashboardLayout: (surface, ref, action) => ipcRenderer.invoke('plugins:dashboardLayout', surface, ref, action),
+    dashboardDemand: snapshot => ipcRenderer.send('plugins:dashboardDemand', snapshot),
     setDemand: (surface, refs) => ipcRenderer.send('plugins:demand', { surface, refs }),
     onViews: (callback) => {
       const listener = (_event, payload) => { try { callback(payload); } catch (_) {} };

@@ -14,13 +14,14 @@ const os = require('node:os');
 const path = require('node:path');
 const { senpiWatchSources } = require('./providers/senpi/paths');
 const {
-  antigravityCliDataDir, canonicalWatchPath, canonicalWatchFilePath,
+  additionalAntigravityExtensionDirs, antigravityCliDataDir, canonicalWatchPath, canonicalWatchFilePath,
   clientSourceRoots, copilotExporterWatch
 } = require('./clientSources');
 const { dirExists } = require('./clientSourceObservations');
 const { normalizeCustomScanPaths } = require('./customScanPaths');
-const { ANTIGRAVITY_ACP_SOURCE_ID, discoverAntigravityAcpPaths } = require('./providers/antigravity/acpPaths');
-const { activityWatchIgnored } = require('./sessionActivityWatch');
+const { ANTIGRAVITY_ACP_SOURCE_ID, discoverAntigravityAcpPaths, orcaUserDataDirs } = require('./providers/antigravity/acpPaths');
+const { activityWatchIgnored, comparablePath } = require('./sessionActivityWatch');
+const { tokscaleHomeDir } = require('./tokscaleConfig');
 const { antigravityDataRoots } = require('./providers/antigravity/selfSync');
 const { antigravityConversationSummaryCandidates } = require('./providers/antigravity/sessionMetadata');
 const { cliContextPath } = require('./providers/antigravity/cliContext');
@@ -60,6 +61,7 @@ function clientWatchCandidates(clientsCsv, options = {}) {
         && !(client === 'amp' && root.id === 'amp-threads' && root.optional)
       ))
       .map((root) => root.dir);
+    if (client === 'qoder') byClient.qoder = byClient.qoder.map(qoderWatchPath);
   }
   if (senpiSources) byClient.senpi = [...new Set([...byClient.senpi, ...senpiSources.dirs])];
   return byClient;
@@ -104,6 +106,41 @@ function antigravityMetadataWatchSources(options = {}) {
   });
 }
 
+function qoderWatchPath(dir) {
+  try { return fs.realpathSync.native(dir); }
+  catch (_) { return path.resolve(dir); }
+}
+
+// An international Desktop ledger supplies provenance, so watch it without
+// presenting it as a token source. Keep a replaced link and the target WAL live.
+function qoderMigrationWatchSources(options = {}) {
+  const { env = process.env, platform = process.platform, homeDir } = options;
+  const home = tokscaleHomeDir({ env, platform, homeDir });
+  const roots = [
+    path.join(home, 'Library', 'Application Support'),
+    path.join(home, 'AppData', 'Roaming'),
+    path.join(home, '.config')
+  ];
+  if (platform === 'win32' && env.APPDATA) roots.push(env.APPDATA);
+  if (platform === 'linux' && path.isAbsolute(env.XDG_CONFIG_HOME || '')) roots.push(env.XDG_CONFIG_HOME);
+  const files = new Set();
+  for (const root of new Set(roots.map(qoderWatchPath))) {
+    let names;
+    try { names = fs.readdirSync(root); }
+    catch (_) { continue; }
+    for (const name of names.sort()) {
+      if (!/^com\.qoder\./i.test(name)) continue;
+      const dir = qoderWatchPath(path.join(root, name));
+      if (!dirExists(dir)) continue;
+      const file = path.join(dir, 'sessionMigration.sqlite');
+      files.add(file);
+      try { files.add(fs.realpathSync.native(file)); }
+      catch (_) { /* The ledger can appear after the profile directory. */ }
+    }
+  }
+  return [...files].map(file => ({ file, dir: path.dirname(file) }));
+}
+
 function watchClientRootsForClients(clientsCsv, options = {}) {
   const enabled = new Set(String(clientsCsv || '').split(',').map((value) => value.trim().toLowerCase()).filter(Boolean));
   const acpDirs = enabled.has('antigravity')
@@ -137,9 +174,16 @@ function watchClientRootsForClients(clientsCsv, options = {}) {
     // Watch the parent so a summary DB or WAL created after startup is seen.
     // Its policy below admits only those exact files, never the surrounding tree.
     const summaryDirs = antigravityMetadataWatchSources(options).map(({ dir }) => dir).filter(dirExists);
-    if (acpDirs.length > 0 || summaryDirs.length > 0) {
-      rootsByClient.antigravity = [...new Set([...(rootsByClient.antigravity || []), ...acpDirs, ...summaryDirs])];
+    const orcaRoots = options.orcaUserDataDirs ?? orcaUserDataDirs(options);
+    const acpRoots = [...acpDirs, ...summaryDirs, ...additionalAntigravityExtensionDirs(options).filter(dirExists)];
+    for (const dir of orcaRoots) if (dirExists(dir)) acpRoots.push(dir);
+    if (acpRoots.length > 0) {
+      rootsByClient.antigravity = [...new Set([...(rootsByClient.antigravity || []), ...acpRoots])];
     }
+  }
+  if (enabled.has('qoder')) {
+    const migrationDirs = (options.qoderMigrationSources ?? qoderMigrationWatchSources(options)).map(({ dir }) => dir);
+    if (migrationDirs.length) rootsByClient.qoder = [...new Set([...(rootsByClient.qoder || []), ...migrationDirs])];
   }
   return rootsByClient;
 }
@@ -167,6 +211,15 @@ function watchAttributionRootsForClients(clientsCsv, watchRoots = null, options 
     const sources = options.senpiSources || senpiWatchSources(options);
     attributed.senpi = [...sources.targets.map(target => target.path), ...(normalizeCustomScanPaths(options.customScanPaths, options).senpi || [])];
   }
+  if (rootsByClient.qoder) {
+    const migrationSources = options.qoderMigrationSources ?? qoderMigrationWatchSources(options);
+    const usageDirs = clientWatchCandidates('qoder', options).qoder;
+    const watched = new Set(rootsByClient.qoder.map(dir => comparablePath(qoderWatchPath(dir))));
+    attributed.qoder = [...new Set([
+      ...usageDirs.filter(dir => watched.has(comparablePath(dir))),
+      ...migrationSources.filter(({ dir }) => watched.has(comparablePath(dir))).flatMap(({ file }) => [file, `${file}-wal`])
+    ])];
+  }
   const exporter = options.copilotExporter ?? copilotExporterWatch(os.homedir());
   if (exporter && rootsByClient.copilot) {
     const exporterDir = path.resolve(exporter.dir);
@@ -182,17 +235,27 @@ function watchAttributionRootsForClients(clientsCsv, watchRoots = null, options 
   }
   if (rootsByClient.antigravity) {
     const canonicalRoot = (dir) => path.resolve(canonicalWatchPath(dir));
+    const extensionDirs = additionalAntigravityExtensionDirs(options);
     const usageRoots = new Set([
       ...antigravityDataRoots(options.homeDir || os.homedir()), antigravityCliDataDir(options),
+      ...extensionDirs,
       ...(options.antigravityAcpPaths ?? discoverAntigravityAcpPaths(options)),
       ...(normalizeCustomScanPaths(options.customScanPaths, options).antigravity || [])
     ].map(canonicalRoot));
+    const orcaRoots = options.orcaUserDataDirs ?? orcaUserDataDirs(options);
+    for (const dir of orcaRoots) usageRoots.add(canonicalRoot(dir));
     const summaries = antigravityMetadataWatchSources(options);
     const summaryDirs = new Set(summaries.map(({ dir }) => dir));
     const watched = new Set(rootsByClient.antigravity.map(canonicalRoot));
     const antigravity = rootsByClient.antigravity.filter((dir) => !summaryDirs.has(canonicalRoot(dir)) || usageRoots.has(canonicalRoot(dir)));
     for (const { file, dir } of summaries) {
       if (watched.has(dir)) antigravity.push(file, `${file}-wal`);
+    }
+    // A watched summary directory can acquire its conversations child after
+    // startup. Attribute that subtree without claiming unrelated siblings.
+    for (const dir of extensionDirs) {
+      const parent = canonicalRoot(path.dirname(dir));
+      if (watched.has(parent)) antigravity.push(path.join(parent, path.basename(dir)));
     }
     attributed.antigravity = [...new Set(antigravity)];
   }
@@ -270,12 +333,6 @@ const COPILOT_DB_WATCH_PATTERN = /^(?:data|session-store)\.db(?:-(?:wal|shm))?$/
 const ZCODE_DB_WATCH_PATTERN = /^db\.sqlite(?:-(?:wal|shm))?$/;
 const CHERRY_STUDIO_DB_WATCH_PATTERN = /^cherrystudio\.sqlite(?:-(?:wal|shm))?$/;
 const UNSLOTH_DB_WATCH_PATTERN = /^studio\.db(?:-(?:wal|shm))?$/;
-// Bounded to sessions.db directly under each *default* Devin CLI root; the WAL
-// and SHM sidecars ride along as the live-write signal, as with every other
-// direct-database client. Tokscale's own discovery walks those roots to any
-// depth, so a nested sessions.db still counts toward usage — it just does not
-// get a watcher or a health check, which matches where the product actually
-// installs. The acp-events roots stay recursive event trees.
 const DEVIN_CLI_DB_WATCH_PATTERN = /^sessions\.db(?:-(?:wal|shm))?$/;
 const GOOSE_DB_WATCH_PATTERN = /^sessions\.db(?:-(?:wal|shm))?$/;
 const GROK_UNIFIED_LOG_FILE = 'unified.jsonl';
@@ -287,11 +344,10 @@ const CODEBUDDY_EXTENSION_SOURCE_DIRS = new Set(['CodeBuddyIDE', 'VSCode']);
 // parses" — tokscale gets the token data over RPC from the running language
 // server and only reads `brain/`+`conversations/` to enumerate session ids.
 // These are the paths the IDE touches while a turn is in progress, so they are
-// what tells us the synced cache went stale. The rest of the home is runtime and
-// cache material (bin/, builtin/, crashes/, antigravity_state.pbtxt …) that
-// would make every background write a scan trigger.
+// what tells us the synced cache went stale. Everything else — runtime dirs and
+// summary mirrors like `agyhub_summaries_proto.pb` — stays pruned; session
+// metadata watches `conversation_summaries.db(-wal)` without RPC self-sync.
 const ANTIGRAVITY_SOURCE_DIRS = new Set(['annotations', 'brain', 'conversations']);
-const ANTIGRAVITY_SOURCE_FILES = new Set(['agyhub_summaries_proto.pb']);
 // `brain/` is watched one level deep only. Its children are per-session working
 // dirs holding plans, uploads and screenshots — on a 26-session home that is
 // ~508 directories and ~780 files for ~4 changes a week, while the actual
@@ -352,6 +408,10 @@ function isCodexHome(dir) {
 }
 const pruneCodexHome = (parts) => !CODEX_HOME_TRANSCRIPT_DIRS.has(parts[0]) || pruneDependencyTrees(parts);
 
+function isClaudeTranscript(name) {
+  return name.endsWith('.jsonl') || name.endsWith('.jsonl.zst');
+}
+
 function ignoreDesktopTranscriptPath(parts, resolved) {
   const marker = parts.indexOf('.claude');
   const discovery = marker < 0 ? parts : parts.slice(0, marker);
@@ -367,7 +427,7 @@ function ignoreDesktopTranscriptPath(parts, resolved) {
     try { stat = fs.lstatSync(current); } catch (_) {
       // A removed directory or transcript must still invalidate the scan.
       // Missing entries cannot cause chokidar to descend into a new tree.
-      return marker < 0 || parts.length <= marker + 2 ? false : !resolved.endsWith('.jsonl');
+      return marker < 0 || parts.length <= marker + 2 ? false : !isClaudeTranscript(resolved);
     }
     const laneRoot = marker >= 0 && index === marker + 1;
     const transcriptFile = marker >= 0 && index === parts.length - 1 && index > marker + 1;
@@ -379,13 +439,13 @@ function ignoreDesktopTranscriptPath(parts, resolved) {
         // A previously admitted link can outlive its target. Keep its removal
         // signal; a missing target cannot cause traversal outside the source.
         const missing = error.code === 'ENOENT' || error.code === 'ENOTDIR';
-        return !missing || (!laneRoot && !resolved.endsWith('.jsonl'));
+        return !missing || (!laneRoot && !isClaudeTranscript(resolved));
       }
       if (laneRoot ? !stat.isDirectory() : !stat.isFile()) return true;
     }
     if (index < parts.length - 1 || !transcriptFile) {
       if (!stat.isDirectory()) return true;
-    } else if (!stat.isDirectory() && (!stat.isFile() || !resolved.endsWith('.jsonl'))) {
+    } else if (!stat.isDirectory() && (!stat.isFile() || !isClaudeTranscript(resolved))) {
       return true;
     }
   }
@@ -430,12 +490,14 @@ function watchPolicyEntries(clientsCsv, options = {}) {
   // would stop matching on Windows and silently un-prune the Hermes runtime
   // (issue #38) while the watch itself still worked.
   const canonicalRoot = (dir) => path.resolve(canonicalWatchPath(dir));
+  // Match Qoder's realpath-based watch candidates when classifying their sources.
+  const canonicalSourceRoot = (client, dir) => client === 'qoder' ? qoderWatchPath(dir) : canonicalRoot(dir);
   const entries = [];
   const claimed = new Map();
   let boundedCount = 0;
   const customRoots = new Map(Object.entries(customScanPaths).map(([client, dirs]) => [
     client,
-    new Set(dirs.map(canonicalRoot))
+    new Set(dirs.map(dir => canonicalSourceRoot(client, dir)))
   ]));
   // Same-root duplicates within one client (Kiro's cased globalStorage spellings,
   // Zed's per-platform roots) collapse here. Duplicates ACROSS clients must not:
@@ -466,10 +528,24 @@ function watchPolicyEntries(clientsCsv, options = {}) {
   // discovery with ignoreInitial can record the alias for a later unlink.
   const exporter = options.copilotExporter ?? copilotExporterWatch(os.homedir());
   if (candidates.copilot && exporter) bound('copilot', [exporter.dir], (_parts, resolved) => !exporter.matches(resolved));
+  const qoderMigrationNames = new Map();
+  const qoderMigrations = candidates.qoder ? options.qoderMigrationSources ?? qoderMigrationWatchSources(options) : [];
+  for (const { file, dir } of qoderMigrations) {
+    const names = qoderMigrationNames.get(dir) || new Set();
+    const name = comparablePath(path.basename(file));
+    names.add(name);
+    names.add(`${name}-wal`);
+    qoderMigrationNames.set(dir, names);
+  }
+  for (const [dir, names] of qoderMigrationNames) {
+    const policy = directChildOnly((name) => names.has(comparablePath(name)));
+    entries.push({ root: dir, prefix: descendantPrefix(dir), policy });
+    boundedCount += 1;
+  }
 
   // Claude's parser and source fingerprint also read same-stem agent metadata.
   bound('claude', sourceRoots('claude', 'claude-projects', 'claude-transcripts'),
-    recursiveSourceFiles((name) => name.endsWith('.jsonl') || name.endsWith('.meta.json')));
+    recursiveSourceFiles((name) => isClaudeTranscript(name) || name.endsWith('.meta.json')));
   // Codex compresses a finished rollout to `.jsonl.zst` beside it. chokidar
   // holds a native watcher per discovered file, so an archive that can never
   // grow again keeps a descriptor for the rest of the session — 5.8k of them on
@@ -591,7 +667,7 @@ function watchPolicyEntries(clientsCsv, options = {}) {
   const antigravityEnabled = String(clientsCsv || '').split(',').map((value) => value.trim().toLowerCase()).includes('antigravity');
   bound('antigravity', antigravityEnabled ? antigravityDataRoots(options.homeDir || os.homedir()) : [], (parts) => {
     if (parts.length === 1) {
-      return !ANTIGRAVITY_SOURCE_DIRS.has(parts[0]) && !ANTIGRAVITY_SOURCE_FILES.has(parts[0]);
+      return !ANTIGRAVITY_SOURCE_DIRS.has(parts[0]);
     }
     const firstChild = parts[0];
     if (!ANTIGRAVITY_SOURCE_DIRS.has(firstChild)) return true;
@@ -601,6 +677,22 @@ function watchPolicyEntries(clientsCsv, options = {}) {
     return false;
   });
   if (antigravityEnabled) {
+    const orcaRoots = options.orcaUserDataDirs ?? orcaUserDataDirs(options);
+    const orcaSessions = orcaRoots.map(dir => descendantPrefix(path.join(dir, 'agy-sessions')));
+    const ignoreConversation = recursiveSourceFiles(name => /\.db(?:-wal)?$/.test(name));
+    bound('antigravity', additionalAntigravityExtensionDirs(options), ignoreConversation);
+    // Orca creates a new slot for an isolated chat. Keep the directory chain
+    // live while pruning the rest of Orca's state and each slot's side files.
+    for (const dir of orcaRoots) {
+      bound('antigravity', [dir], (parts, resolved) => {
+        if (parts[0] !== 'agy-sessions') return true;
+        if (parts.length <= 2) return false;
+        if (parts[2] === 'conversations') return parts.length > 3 && ignoreConversation(parts, resolved);
+        return parts.length !== 3 || !/^conversation_summaries\.db(?:-wal)?$/.test(parts[2]);
+      });
+    }
+    bound('antigravity', sourceRoots('antigravity', ANTIGRAVITY_ACP_SOURCE_ID)
+      .filter(dir => orcaSessions.some(prefix => dir.startsWith(prefix))), ignoreConversation);
     for (const { file, dir } of antigravityMetadataWatchSources(options)) {
       const name = path.basename(file);
       bound('antigravity', [dir], directChildOnly((child) => child === name || child === `${name}-wal`));
@@ -671,7 +763,16 @@ function watchPolicyEntries(clientsCsv, options = {}) {
   bound('cherrystudio', withBasename('cherrystudio', 'Data'), directChildOnly((name) => CHERRY_STUDIO_DB_WATCH_PATTERN.test(name)));
   bound('catpaw', candidates.catpaw || [], directChildOnly((name) => catpawDatabaseName(name.replace(/-(?:wal|shm)$/, ''))));
   bound('unsloth', candidates.unsloth || [], directChildOnly((name) => UNSLOTH_DB_WATCH_PATTERN.test(name)));
-  bound('devin', withBasename('devin', 'cli'), directChildOnly((name) => DEVIN_CLI_DB_WATCH_PATTERN.test(name)));
+  bound('devin', sourceRoots('devin', 'devin-cli-db'), (parts) => {
+    if (parts[0] === 'sessions') {
+      return parts.length > 2 && !(parts.length === 3 && ['log.jsonl', 'meta.json'].includes(parts[2]));
+    }
+    return parts.length > 1 || !DEVIN_CLI_DB_WATCH_PATTERN.test(parts[0]);
+  });
+  bound('devin', sourceRoots('devin', 'devin-cli-sessions'), (parts) =>
+    parts.length > 1 && !(parts.length === 2 && ['log.jsonl', 'meta.json'].includes(parts[1])));
+  bound('devin', sourceRoots('devin', 'devin-desktop-acp'),
+    recursiveSourceFiles(name => /(?:\.ndjson|\.db(?:-wal)?)$/.test(name)));
   // The dual-source Grok scanner derives exactly logs/unified.jsonl from each
   // Grok home.
   bound('grok', withBasename('grok', 'logs'), directChildOnly((name) => name === GROK_UNIFIED_LOG_FILE));
@@ -692,7 +793,7 @@ function watchPolicyEntries(clientsCsv, options = {}) {
   // built-in comes from the source list instead, which still says so.
   const builtInBySource = new Map(Object.entries(rootsByClient).map(([client, roots]) => [
     client,
-    new Set(roots.filter((root) => !root.custom).map((root) => canonicalRoot(root.dir)))
+    new Set(roots.filter((root) => !root.custom).map((root) => canonicalSourceRoot(client, root.dir)))
   ]));
   const isCustomOnly = (client, root) => Boolean(customRoots.get(client)?.has(root))
     && !builtInBySource.get(client)?.has(root);
@@ -914,12 +1015,14 @@ function openWatch(chokidar, config = {}, onEvent) {
   const ignored = activityWatchIgnored(watchIgnoreMatcher(config.clients, {
     customScanPaths: config.customScanPaths,
     antigravityAcpPaths: config.antigravityAcpPaths,
+    orcaUserDataDirs: config.orcaUserDataDirs,
     cursorDesktopRoots: config.cursorDesktopRoots,
     homeDir: config.homeDir,
     env: config.env,
     cwdDir: config.cwdDir,
     codexHomes: config.codexHomes,
     senpiSources: config.senpiSources,
+    qoderMigrationSources: config.qoderMigrationSources,
     copilotExporter
   }), config.usageDirs || config.dirs || [], config.activitySources || []);
   const limit = Number.isInteger(config.pollingEntryLimit) && config.pollingEntryLimit >= 0
@@ -942,17 +1045,45 @@ function openWatch(chokidar, config = {}, onEvent) {
     error.code = WATCH_POLLING_LIMIT_CODE;
     throw error;
   }
+  // ignoreInitial suppresses even writes made while the watcher child was
+  // starting. Both Chokidar versions pass file stats to the filter during
+  // discovery. Reuse them after polling admission, without another tree walk.
+  let startupChanges = onEvent && Number.isFinite(config.watchSinceMs) ? new Set() : null;
+  const filter = startupChanges ? (file, stats) => {
+    if (ignored?.(file, stats)) return true;
+    if (!startupChanges || !stats) return false;
+    // Chokidar 6 can report the link itself. A write changes the target's
+    // timestamp, but attribution must still use the watched path.
+    if (stats.isSymbolicLink?.()) {
+      try { stats = fs.statSync(file); } catch (_) { return false; }
+    }
+    // mtimeMs can be a bigint on Windows or fractional elsewhere. Include
+    // the current millisecond, but don't replay future-dated files on restart.
+    if (stats.mtimeMs >= config.watchSinceMs && stats.isFile()
+      && stats.mtimeMs < Date.now() + 1) {
+      // Chokidar filters with forward slashes but emits native Windows paths.
+      startupChanges.add(path.normalize(file));
+    }
+    return false;
+  } : ignored;
   // Chokidar 4 treats an empty override as unset. Chokidar 6 reads the
   // environment synchronously and rejects the zero it gets from an empty string.
   const emptyInterval = process.env.CHOKIDAR_INTERVAL === '';
   if (emptyInterval) delete process.env.CHOKIDAR_INTERVAL;
   let watcher;
   try {
-    watcher = chokidar.watch(config.dirs, watcherOptions(usePolling, ignored));
+    watcher = chokidar.watch(config.dirs, watcherOptions(usePolling, filter));
   } finally {
     if (emptyInterval) process.env.CHOKIDAR_INTERVAL = '';
   }
+  if (startupChanges) watcher.on('ready', () => {
+    if (!startupChanges) return;
+    const changes = startupChanges;
+    startupChanges = null;
+    for (const file of changes) onEvent('change', file);
+  });
   if (onEvent) watcher.on('all', (event, filePath) => {
+    startupChanges?.delete(filePath);
     // Reuse the matcher that saw initial discovery. Keep the reported path so
     // the collector can still apply every other client's own source policy.
     const unlinkedExporter = event === 'unlink' && copilotExporter?.matches(path.resolve(filePath))
@@ -1001,26 +1132,45 @@ function watcherOptions(usePolling, ignored) {
 // Cursor's read-only desktop credential/title queries change state.vscdb-shm too.
 const SELF_WATCHED_SQLITE_SIDECAR_CLIENTS = Object.freeze([
   'antigravity', 'catpaw', 'cherrystudio', 'copilot', 'cursor', 'devin', 'goose',
-  'hermes', 'kilo', 'kiro', 'mimo', 'mcode', 'opencode', 'openclaw', 'unsloth', 'zcode', 'zed'
+  'hermes', 'kilo', 'kiro', 'mimo', 'mcode', 'opencode', 'openclaw', 'qoder', 'unsloth', 'zcode', 'zed'
 ]);
 
-function isSelfWatchSqliteSidecarEvent(filePath, rootsByClient = {}) {
-  // Match SQLite's wal-index suffix, not one client's database basename: ZCode's
-  // file is db.sqlite-shm, whose name does not contain '.db-'. The suffix is
-  // required to be one of the SQLite extensions this collector's clients use, so
-  // the match cannot widen into an unrelated '-shm' sidecar, and it never matches
-  // the -wal or the database itself.
+function isSelfWatchSqliteSidecarEvent(filePath, rootsByClient = {}, event = null, emptyAntigravityWals = null) {
+  // Drop wal-index (`-shm`) and empty 0-byte `-wal` add/change sidecars that
+  // read-only SQLite scans create on quiescent WAL databases (committed WALs
+  // carry at least a 32-byte header + frame; checkpoints write the DB first).
   const name = path.basename(String(filePath || ''));
-  if (!/^[^/]+\.(?:db|sqlite|sqlite3|vscdb)-shm$/.test(name)) return false;
+  const match = /^[^/]+\.(?:db|sqlite|sqlite3|vscdb)-(shm|wal)$/.exec(name);
+  if (!match) return false;
   const resolved = path.resolve(filePath);
-  return SELF_WATCHED_SQLITE_SIDECAR_CLIENTS.some((client) => (rootsByClient[client] || [])
-    .some((root) => resolved.startsWith(descendantPrefix(path.resolve(root)))));
+  const insideRoot = client => (rootsByClient[client] || [])
+    .some(root => resolved.startsWith(descendantPrefix(path.resolve(root))));
+  if (!SELF_WATCHED_SQLITE_SIDECAR_CLIENTS.some(insideRoot)) return false;
+  if (match[1] === 'shm') return true;
+  // A scanner can also remove the empty Antigravity conversation WAL on
+  // close. An unlink has no stat, so use the last observed size for this path.
+  const observedEmpty = emptyAntigravityWals && name.endsWith('.db-wal')
+    && name !== 'conversation_summaries.db-wal' && insideRoot('antigravity') ? emptyAntigravityWals : null;
+  // Chokidar on macOS can report removal of a file as unlinkDir. Only
+  // recognize it here when we already observed an empty regular file.
+  if (event === 'unlink' || event === 'unlinkDir') return observedEmpty?.delete(resolved) ?? false;
+  let empty = false;
+  try {
+    const stat = fs.statSync(resolved, { throwIfNoEntry: false });
+    empty = Boolean(stat?.isFile() && stat.size === 0);
+  } catch (_) { /* Unreadable is not evidence of an empty WAL. */ }
+  if (observedEmpty && (event === 'add' || event === 'change')) {
+    if (empty) observedEmpty.add(resolved);
+    else observedEmpty.delete(resolved);
+  }
+  return empty;
 }
 
 module.exports = {
   clientWatchCandidates,
   selfSyncSourceRootsForClients,
   antigravityMetadataWatchSources,
+  qoderMigrationWatchSources,
   watchClientRootsForClients,
   watchPathsForClients,
   watchAttributionRootsForClients,

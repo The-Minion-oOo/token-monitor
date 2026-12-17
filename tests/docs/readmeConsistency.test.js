@@ -52,7 +52,7 @@ const supportedToolIds = (text, file) => text
   });
 
 const supportedToolOrder = [
-  'Claude Code',
+  'Claude',
   'Codex',
   'OpenCode',
   'Hermes Agent',
@@ -96,6 +96,7 @@ const supportedToolOrder = [
   'Jcode',
   'Junie',
   'OpenCodeReview',
+  'Gemini',
   'TypeSafe',
   'OpenRouter',
   'Volcengine',
@@ -155,6 +156,7 @@ const supportedToolIdOrder = [
   'jcode',
   'junie',
   'opencodereview',
+  'gemini',
   'typesafe',
   'openrouter',
   'volcengine',

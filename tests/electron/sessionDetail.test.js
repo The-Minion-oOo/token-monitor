@@ -641,6 +641,34 @@ test('openSessionDetail ignores a stale period result that completes last', asyn
   assert.deepEqual(renders.filter((render) => render.detail).map((render) => render.detail.marker), ['month']);
 });
 
+test('a retained Today selection cannot paint late transcript results over TOTAL', async () => {
+  for (const result of ['open', 'error', 'refresh']) {
+    const pending = deferred();
+    let reads = 0;
+    const { state, renders, openSessionDetail, refreshOpenSessionDetail } = sessionDetailHarness(() => {
+      if (++reads === 1 && result === 'refresh') return { found: true };
+      return pending.promise;
+    });
+    const row = { totalTokens: 10, costUsd: 1 };
+    state.stats = { periods: { today: { sessions: { 'claude:s': row } }, allTime: {} } };
+    let reading = openSessionDetail({ client: 'claude', sessionId: 's' });
+    if (result === 'refresh') {
+      await reading;
+      row.totalTokens++;
+      reading = refreshOpenSessionDetail();
+    }
+    const selected = state.openSession;
+    const count = renders.length;
+    // The same selection survives both the first pull and an unavailable list.
+    state.period = 'allTime';
+    if (result === 'error') pending.reject(new Error('late failure'));
+    else pending.resolve({ found: true, marker: 'today' });
+    await reading;
+    assert.equal(state.openSession, selected);
+    assert.equal(renders.length, count, result);
+  }
+});
+
 test('a confirmed remote session never opens a local transcript with the same ID', async () => {
   let localReads = 0;
   const { openSessionDetail, refreshOpenSessionDetail, renders, state } = sessionDetailHarness(() => {
@@ -736,6 +764,27 @@ test('Reasonix marks a failed list read and retries on Refresh', async () => {
   assert.notEqual(request().failed, true);
   assert.equal(request().periods, emptyPeriods);
   assert.equal(renders(), 2);
+});
+
+test('Session detail IPC takes Codex and Antigravity roots from current main-process settings', () => {
+  const main = fs.readFileSync(path.join(__dirname, '../../src/electron/main.js'), 'utf8');
+  const source = main.slice(main.indexOf("  ipcMain.handle('session:getDetail'"),
+    main.indexOf("  ipcMain.handle('stream:status'"));
+  const settings = { customScanPaths: { codex: ['/configured'], antigravity: ['/configured-antigravity'], claude: ['/other-client'] } };
+  let handle;
+  vm.runInNewContext(source, {
+    ipcMain: { handle: (_name, handler) => { handle = handler; } },
+    settings,
+    readSessionDetailForPlatform: args => args,
+    lookupModelPricing: () => null
+  });
+  const request = { client: 'codex', sessionId: 'session', customScanPaths: { codex: ['/renderer-supplied'] } };
+  assert.deepEqual(handle(null, request).customScanPaths.codex, ['/configured']);
+  settings.customScanPaths.codex = ['/newly-configured'];
+  assert.deepEqual(handle(null, request).customScanPaths.codex, ['/newly-configured']);
+  const antigravity = { ...request, client: 'antigravity', customScanPaths: { antigravity: ['/renderer-supplied'] } };
+  assert.deepEqual(handle(null, antigravity).customScanPaths.antigravity, ['/configured-antigravity']);
+  assert.equal(handle(null, { ...request, client: 'claude' }).customScanPaths, undefined);
 });
 
 test('Reasonix list IPC does not reuse a worker read started before midnight', async () => {
