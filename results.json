@@ -1,0 +1,686 @@
+{
+  "1-baseline": {
+    "osTreeSamplesAfterThreshold": 18,
+    "osTreeAfterThresholdMiB": {
+      "work": [
+        234.7,
+        235.2
+      ],
+      "commit": [
+        388.1,
+        388.7
+      ]
+    },
+    "osTreeByRoleAfterThresholdMiB": {
+      "main": {
+        "work": [
+          93.4,
+          94.0
+        ],
+        "commit": [
+          151.6,
+          152.4
+        ]
+      },
+      "gpu-process": {
+        "work": [
+          35.9,
+          35.9
+        ],
+        "commit": [
+          104.2,
+          104.2
+        ]
+      },
+      "utility": {
+        "work": [
+          8.2,
+          8.2
+        ],
+        "commit": [
+          12.4,
+          12.5
+        ]
+      },
+      "renderer": {
+        "work": [
+          78.6,
+          78.7
+        ],
+        "commit": [
+          88.9,
+          88.9
+        ]
+      },
+      "Usage worker": {
+        "work": [
+          18.5,
+          18.8
+        ],
+        "commit": [
+          31.0,
+          31.0
+        ]
+      }
+    },
+    "electronProcessSamplesMiB": {
+      "visible": {
+        "work": [
+          290.2,
+          290.2
+        ],
+        "commit": [
+          434.4,
+          434.4
+        ]
+      },
+      "hidden-before": {
+        "work": [
+          215.9,
+          221.7
+        ],
+        "commit": [
+          356.3,
+          361.1
+        ]
+      },
+      "hidden-after": {
+        "work": [
+          215.9,
+          216.7
+        ],
+        "commit": [
+          357.0,
+          358.0
+        ]
+      },
+      "reopened": {
+        "work": [
+          225.6,
+          225.6
+        ],
+        "commit": [
+          370.6,
+          370.6
+        ]
+      }
+    },
+    "quietTimeToHibernateMs": null,
+    "secondInstanceToVisibleMs": 756,
+    "beforeUsage": [
+      140,
+      140,
+      140
+    ],
+    "reopenedUsage": [
+      320,
+      320,
+      320
+    ]
+  },
+  "1-candidate": {
+    "osTreeSamplesAfterThreshold": 18,
+    "osTreeAfterThresholdMiB": {
+      "work": [
+        153.1,
+        153.5
+      ],
+      "commit": [
+        295.4,
+        296.3
+      ]
+    },
+    "osTreeByRoleAfterThresholdMiB": {
+      "main": {
+        "work": [
+          93.2,
+          93.7
+        ],
+        "commit": [
+          151.0,
+          151.7
+        ]
+      },
+      "gpu-process": {
+        "work": [
+          36.6,
+          36.6
+        ],
+        "commit": [
+          104.9,
+          105.0
+        ]
+      },
+      "utility": {
+        "work": [
+          7.8,
+          7.9
+        ],
+        "commit": [
+          12.0,
+          12.1
+        ]
+      },
+      "Usage worker": {
+        "work": [
+          15.5,
+          15.8
+        ],
+        "commit": [
+          27.4,
+          27.6
+        ]
+      }
+    },
+    "electronProcessSamplesMiB": {
+      "visible": {
+        "work": [
+          282.1,
+          282.1
+        ],
+        "commit": [
+          425.2,
+          425.2
+        ]
+      },
+      "hidden-before": {
+        "work": [
+          215.0,
+          220.4
+        ],
+        "commit": [
+          355.4,
+          361.3
+        ]
+      },
+      "hidden-after": {
+        "work": [
+          137.5,
+          138.2
+        ],
+        "commit": [
+          267.7,
+          268.7
+        ]
+      },
+      "reopened": {
+        "work": [
+          238.1,
+          242.3
+        ],
+        "commit": [
+          382.0,
+          386.3
+        ]
+      }
+    },
+    "quietTimeToHibernateMs": 600318,
+    "secondInstanceToVisibleMs": 861,
+    "beforeUsage": [
+      140,
+      140,
+      140
+    ],
+    "reopenedUsage": [
+      320,
+      320,
+      320
+    ]
+  },
+  "2-baseline": {
+    "osTreeSamplesAfterThreshold": 19,
+    "osTreeAfterThresholdMiB": {
+      "work": [
+        230.7,
+        231.6
+      ],
+      "commit": [
+        378.8,
+        379.6
+      ]
+    },
+    "osTreeByRoleAfterThresholdMiB": {
+      "main": {
+        "work": [
+          93.3,
+          94.1
+        ],
+        "commit": [
+          151.1,
+          152.0
+        ]
+      },
+      "gpu-process": {
+        "work": [
+          34.2,
+          34.2
+        ],
+        "commit": [
+          99.4,
+          99.5
+        ]
+      },
+      "utility": {
+        "work": [
+          7.7,
+          7.8
+        ],
+        "commit": [
+          11.9,
+          12.0
+        ]
+      },
+      "renderer": {
+        "work": [
+          79.9,
+          80.0
+        ],
+        "commit": [
+          89.4,
+          89.5
+        ]
+      },
+      "Usage worker": {
+        "work": [
+          15.6,
+          15.9
+        ],
+        "commit": [
+          26.8,
+          27.0
+        ]
+      }
+    },
+    "electronProcessSamplesMiB": {
+      "visible": {
+        "work": [
+          284.0,
+          285.0
+        ],
+        "commit": [
+          425.6,
+          426.9
+        ]
+      },
+      "hidden-before": {
+        "work": [
+          215.0,
+          218.8
+        ],
+        "commit": [
+          352.1,
+          355.6
+        ]
+      },
+      "hidden-after": {
+        "work": [
+          215.1,
+          216.0
+        ],
+        "commit": [
+          352.0,
+          352.8
+        ]
+      },
+      "reopened": {
+        "work": [
+          228.4,
+          228.4
+        ],
+        "commit": [
+          374.7,
+          374.8
+        ]
+      }
+    },
+    "quietTimeToHibernateMs": null,
+    "secondInstanceToVisibleMs": 476,
+    "beforeUsage": [
+      140,
+      140,
+      140
+    ],
+    "reopenedUsage": [
+      320,
+      320,
+      320
+    ]
+  },
+  "2-candidate": {
+    "osTreeSamplesAfterThreshold": 20,
+    "osTreeAfterThresholdMiB": {
+      "work": [
+        149.5,
+        150.1
+      ],
+      "commit": [
+        287.1,
+        288.0
+      ]
+    },
+    "osTreeByRoleAfterThresholdMiB": {
+      "main": {
+        "work": [
+          92.8,
+          93.6
+        ],
+        "commit": [
+          150.2,
+          151.2
+        ]
+      },
+      "gpu-process": {
+        "work": [
+          33.5,
+          33.6
+        ],
+        "commit": [
+          98.5,
+          98.6
+        ]
+      },
+      "utility": {
+        "work": [
+          7.8,
+          7.8
+        ],
+        "commit": [
+          12.0,
+          12.1
+        ]
+      },
+      "Usage worker": {
+        "work": [
+          15.3,
+          15.5
+        ],
+        "commit": [
+          26.3,
+          26.5
+        ]
+      }
+    },
+    "electronProcessSamplesMiB": {
+      "visible": {
+        "work": [
+          277.5,
+          278.8
+        ],
+        "commit": [
+          418.4,
+          420.1
+        ]
+      },
+      "hidden-before": {
+        "work": [
+          211.9,
+          216.3
+        ],
+        "commit": [
+          349.1,
+          353.3
+        ]
+      },
+      "hidden-after": {
+        "work": [
+          134.1,
+          135.0
+        ],
+        "commit": [
+          260.7,
+          261.8
+        ]
+      },
+      "reopened": {
+        "work": [
+          244.2,
+          244.5
+        ],
+        "commit": [
+          384.8,
+          385.2
+        ]
+      }
+    },
+    "quietTimeToHibernateMs": 600365,
+    "secondInstanceToVisibleMs": 424,
+    "beforeUsage": [
+      140,
+      140,
+      140
+    ],
+    "reopenedUsage": [
+      320,
+      320,
+      320
+    ]
+  },
+  "3-baseline": {
+    "osTreeSamplesAfterThreshold": 19,
+    "osTreeAfterThresholdMiB": {
+      "work": [
+        230.1,
+        231.0
+      ],
+      "commit": [
+        377.6,
+        378.7
+      ]
+    },
+    "osTreeByRoleAfterThresholdMiB": {
+      "main": {
+        "work": [
+          92.5,
+          93.4
+        ],
+        "commit": [
+          150.2,
+          151.2
+        ]
+      },
+      "gpu-process": {
+        "work": [
+          34.3,
+          34.3
+        ],
+        "commit": [
+          99.3,
+          99.4
+        ]
+      },
+      "utility": {
+        "work": [
+          7.8,
+          7.8
+        ],
+        "commit": [
+          11.9,
+          12.0
+        ]
+      },
+      "renderer": {
+        "work": [
+          80.1,
+          80.3
+        ],
+        "commit": [
+          89.8,
+          90.0
+        ]
+      },
+      "Usage worker": {
+        "work": [
+          15.4,
+          15.7
+        ],
+        "commit": [
+          26.4,
+          26.4
+        ]
+      }
+    },
+    "electronProcessSamplesMiB": {
+      "visible": {
+        "work": [
+          280.1,
+          281.5
+        ],
+        "commit": [
+          420.2,
+          421.9
+        ]
+      },
+      "hidden-before": {
+        "work": [
+          214.0,
+          219.5
+        ],
+        "commit": [
+          350.6,
+          355.8
+        ]
+      },
+      "hidden-after": {
+        "work": [
+          214.7,
+          215.7
+        ],
+        "commit": [
+          351.4,
+          352.5
+        ]
+      },
+      "reopened": {
+        "work": [
+          229.3,
+          230.2
+        ],
+        "commit": [
+          376.3,
+          377.2
+        ]
+      }
+    },
+    "quietTimeToHibernateMs": null,
+    "secondInstanceToVisibleMs": 708,
+    "beforeUsage": [
+      140,
+      140,
+      140
+    ],
+    "reopenedUsage": [
+      320,
+      320,
+      320
+    ]
+  },
+  "3-candidate": {
+    "osTreeSamplesAfterThreshold": 19,
+    "osTreeAfterThresholdMiB": {
+      "work": [
+        151.1,
+        151.9
+      ],
+      "commit": [
+        288.3,
+        289.5
+      ]
+    },
+    "osTreeByRoleAfterThresholdMiB": {
+      "main": {
+        "work": [
+          93.6,
+          94.4
+        ],
+        "commit": [
+          151.0,
+          152.1
+        ]
+      },
+      "gpu-process": {
+        "work": [
+          34.0,
+          34.1
+        ],
+        "commit": [
+          98.6,
+          98.7
+        ]
+      },
+      "utility": {
+        "work": [
+          8.1,
+          8.1
+        ],
+        "commit": [
+          12.4,
+          12.5
+        ]
+      },
+      "Usage worker": {
+        "work": [
+          15.3,
+          15.6
+        ],
+        "commit": [
+          26.4,
+          26.7
+        ]
+      }
+    },
+    "electronProcessSamplesMiB": {
+      "visible": {
+        "work": [
+          282.9,
+          284.0
+        ],
+        "commit": [
+          423.1,
+          424.5
+        ]
+      },
+      "hidden-before": {
+        "work": [
+          215.8,
+          220.9
+        ],
+        "commit": [
+          351.9,
+          357.0
+        ]
+      },
+      "hidden-after": {
+        "work": [
+          135.7,
+          136.6
+        ],
+        "commit": [
+          262.0,
+          263.2
+        ]
+      },
+      "reopened": {
+        "work": [
+          243.6,
+          244.5
+        ],
+        "commit": [
+          385.4,
+          386.6
+        ]
+      }
+    },
+    "quietTimeToHibernateMs": 600252,
+    "secondInstanceToVisibleMs": 506,
+    "beforeUsage": [
+      140,
+      140,
+      140
+    ],
+    "reopenedUsage": [
+      320,
+      320,
+      320
+    ]
+  }
+}
