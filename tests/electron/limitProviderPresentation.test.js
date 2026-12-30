@@ -533,7 +533,7 @@ test('Home omits reset rows that have no visible reset content', () => {
 test('capability tags explain how each provider is collected in settings', () => {
   assert.deepEqual(limitProviderCapabilityTags('claude'), ["OAuth/CLI/Web"]);
   assert.deepEqual(limitProviderCapabilityTags('codex'), ["OAuth/Desktop app/CLI"]);
-  assert.deepEqual(limitProviderCapabilityTags('cursor'), ["Desktop app/Web"]);
+  assert.deepEqual(limitProviderCapabilityTags('cursor'), ["Desktop app/OAuth/Web"]);
   assert.deepEqual(limitProviderCapabilityTags('antigravity'), ["CLI/Desktop app/OAuth"]);
   assert.deepEqual(limitProviderCapabilityTags('opencode'), ["API key/OAuth/Web/Local"]);
   assert.deepEqual(limitProviderCapabilityTags('grok'), ["CLI/Web"]);
@@ -2820,6 +2820,8 @@ test('main limits cache reuses unchanged data and repaints when token units chan
     els: { limitsPanel: { children: [], replaceChildren(...nodes) { this.children = nodes; paints++; } } },
     currentLocale: () => 'zh-TW',
     limitDetailTooltipShouldHoldRender: () => false,
+    antigravityAccountControl: { deferRender: () => false, stateSignature: () => [] },
+    legacyAccountOwners: { antigravity: { cli: { accounts: [] } } },
     codexAccountControl: { deferRender: () => false, stateSignature: () => [] },
     enabledLimitProviderSet: () => new Set(['muse']),
     providersByLimitProviderId: records => new Map([['muse', records]]),
@@ -3152,6 +3154,27 @@ for (const id of ['mimo', 'minimax']) {
   });
 }
 
+test('Muse Settings prefers its live Web lane over an unconfigured Code lane', () => {
+  const web = { provider: 'muse', source: 'web', status: 'ok' };
+  const cli = { provider: 'muse', source: 'cli', status: 'notConfigured' };
+  assert.equal(presentation.limitProviderSettingsRecord([web, cli], 'muse'), web);
+  assert.equal(presentation.limitProviderSettingsRecord([cli, web], 'muse'), web);
+});
+
+test('Muse Settings ignores a stale successful Code lane when Web is fresh', () => {
+  const web = { provider: 'muse', source: 'web', status: 'ok', stale: false };
+  const staleCode = { provider: 'muse', source: 'cli', status: 'ok', stale: true };
+  assert.equal(presentation.limitProviderSettingsRecord([web, staleCode], 'muse'), web);
+  assert.equal(presentation.limitProviderSettingsRecord([staleCode, web], 'muse'), web);
+});
+
+test('Muse Settings keeps a stale successful reading ahead of a non-stale failed Web lane', () => {
+  const staleCode = { provider: 'muse', source: 'cli', status: 'ok', stale: true };
+  const failedWeb = { provider: 'muse', source: 'web', status: 'unavailable', stale: false };
+  assert.equal(presentation.limitProviderSettingsRecord([staleCode, failedWeb], 'muse'), staleCode);
+  assert.equal(presentation.limitProviderSettingsRecord([failedWeb, staleCode], 'muse'), staleCode);
+});
+
 test('OpenRouter grouped plan policy separates profile identities, explicit plans, and recovery status', () => {
   const view = createLimitWindowsView({ presentation: require('../../src/electron/renderer/limits/providerPresentation') });
   for (const [status, recovery] of [['ok', ''], ['unauthorized', 'Sign in again'], ['unavailable', 'Unavailable']]) {
@@ -3381,7 +3404,7 @@ test('Kimi credential statuses are localized in settings', () => {
   assert.match(i18n, /'settings\.limits\.status\.updateCredential': '更新憑證'/);
 });
 
-test('Kimi, Droid and MiMo limits reuse their tracked-client colors', () => {
+test('Kimi, Droid and MiMo limits reuse their tracked-client colors; Gemini keeps its vendor colour', () => {
   const app = readRendererFile('app.js');
   const dock = readRendererFile('edgeDock/dock.js');
   assert.equal(LIMIT_PROVIDER_LABELS.kimi, 'Kimi');
@@ -3391,12 +3414,18 @@ test('Kimi, Droid and MiMo limits reuse their tracked-client colors', () => {
   assert.match(app, /if \(providerId === 'factory'\) return clientColors\.droid;/);
   assert.doesNotMatch(app, /providerId === 'mimo'/);
   assert.match(app, /const color = limitProviderColor\(id\);/);
+  const usageCharts = require('../../src/electron/renderer/usageCharts');
+  const clientColors = { mimo: '#111111', xiaomi: '#222222', droid: '#333333', default: '#444444' };
   const dockColor = runViewFixture(
     `(${functionBody(dock, 'limitProviderColor', 'providerColor')})`,
-    { pluginQuotaMetadata: () => null, clientColors: { mimo: '#111111', xiaomi: '#222222', droid: '#333333', default: '#444444' } }
+    { pluginQuotaMetadata: () => null, clientColors, limitProviderBrandColor: (id) => clientColors[id] || clientColors.default }
   );
   assert.equal(dockColor('mimo'), '#111111');
   assert.equal(dockColor('factory'), '#333333');
+  // Gemini CLI usage rows and the Gemini app limits row share the Gemini blue.
+  assert.equal(usageCharts.clientColors.gemini, '#4285f4');
+  assert.equal(usageCharts.limitProviderBrandColor('gemini'), usageCharts.modelColors.gemini);
+  assert.equal(usageCharts.limitProviderBrandColor('mimo'), usageCharts.clientColors.mimo);
 });
 
 // A value produced inside a vm realm carries that realm's prototypes, which
@@ -3845,6 +3874,7 @@ test('a successful subscription save defers the full render until close complete
     appearanceColorPicker: {},
     subscriptionText: { serviceColor() {} },
     clientColors: {},
+    modelColors: {},
     subscriptionSuggestedPlanName() {},
     beginSubscriptionEdit() {},
     beginSubscriptionAddFor() {},
@@ -4454,13 +4484,25 @@ test('the settings rows date themselves in short form, the tooltip in full', () 
   const app = readRendererFile('app.js');
   const meta = functionBody(app, 'subscriptionRowMeta', 'renderSubscriptionRows');
   const text = readSharedFile('subscriptionText.js');
-  const short = functionBody(text, 'shortDateText', 'elapsedText');
   const full = functionBody(text, 'dateText', 'shortDateText');
   const planRows = viewBody('subscriptionPlanTooltipRows', 'topUpTooltipRows');
 
-  // Two dense lines in a ~300px panel: the date is the longest thing on the
-  // second one, and the locale already defines a numeric short form for it.
-  assert.match(short, /dateStyle: 'short'/);
+  // Two dense lines in a ~300px panel, so the date stays short. It still names
+  // the month: the editor's native date fields follow the OS region, not the UI
+  // language, and beside those a numeric date can be read either way round.
+  const { shortDateText } = require('../../src/shared/subscriptionText');
+  const today = '2026-12-15';
+  assert.equal(shortDateText('en', '2026-12-05', today), 'Dec 5');
+  assert.equal(shortDateText('en', '2027-01-05', today), 'Jan 5, 2027');
+  assert.equal(shortDateText('zh-CN', '2026-12-05', today), '12月5日');
+  assert.equal(shortDateText('zh-CN', '2027-01-05', today), '2027年1月5日');
+  assert.equal(shortDateText('es', '2026-12-05', today), '5 dic');
+  assert.equal(shortDateText('es', '2027-01-05', today), '5 ene 2027');
+  for (const locale of ['en', 'es', 'pt-BR']) {
+    for (const date of ['2026-12-05', '2027-01-05']) {
+      assert.doesNotMatch(shortDateText(locale, date, today), /^\d+\/\d+\/\d+$/);
+    }
+  }
   assert.match(full, /month: 'short'/);
   assert.doesNotMatch(meta, /subscriptionText\.dateText\(/);
   // The tooltip has the room, so it keeps spelling the date out.
@@ -5005,6 +5047,10 @@ test('Home shows an Antigravity 5-hour lane blocked by its spent weekly quota as
   assert.deepEqual(limitProviderHomeWindow('antigravity', blocked, helpers), {
     ...blocked, showMeter: true, remainingPercent: 0, usedPercent: 100, resetDescription: ''
   });
+  const resetOwned = { ...blocked, resetsAt: '2026-12-16T21:00:00.000Z' };
+  assert.deepEqual(limitProviderHomeWindow('antigravity', resetOwned, { ...helpers, windows: [resetOwned, spent] }), {
+    ...resetOwned, showMeter: true, remainingPercent: 0, usedPercent: 100, resetDescription: ''
+  }, 'a reset on the blocked bucket keeps its countdown; only the note is cleared');
   const otherGroup = { ...spent, label: 'Gemini weekly' };
   assert.equal(limitProviderHomeWindow('antigravity', blocked, { ...helpers, windows: [blocked, otherGroup] }), blocked,
     'another group\'s spent weekly quota does not block this lane');

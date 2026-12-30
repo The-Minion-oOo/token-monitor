@@ -127,3 +127,34 @@ test('Worker rejects a wrong, empty, or length-mismatched header secret', async 
     'x-token-monitor-secret': 'nope'
   }))).status, 401);
 });
+
+test('Worker keeps system readings transient, private and separate from device accounting',async()=>{
+  const hub=await hubDO();
+  const url='https://hub.example/api/system';
+  const headers={authorization:'Bearer shh'};
+  assert.equal((await hub.fetch(request(url))).status,401);
+  const put=body=>hub.fetch(request(url,headers,{method:'PUT',body:JSON.stringify(body)}));
+  assert.equal((await put({})).status,400);
+  assert.equal((await put({data:'x'.repeat(5000)})).status,413);
+  const first=await put({deviceId:'one',ram:10,total:30,top:['private']});
+  assert.equal(first.status,200);
+  assert.equal((await first.json()).watched,false);
+  const reply=await (await hub.fetch(request(url,headers))).json();
+  assert.equal((await (await put({deviceId:'one',ram:10,total:30})).json()).watched,true);
+  assert.equal(reply.devices[0].ram,10);
+  assert.ok(!JSON.stringify(reply).includes('private'));
+  assert.equal(hub.deviceHeads.size,0);
+});
+
+test('Worker leaves sessions out of the device list on request and keeps the totals', async () => {
+  const hub = await hubDO();
+  const headers = { authorization: 'Bearer shh', 'content-type': 'application/json' };
+  await hub.fetch(request('https://hub.example/api/ingest', headers, { method: 'POST', body: JSON.stringify({
+    deviceId: 'dev-a', today: { totalTokens: 5, sessions: { a: { client: 'codex', sessionId: 'a', totalTokens: 5 } } }
+  }) }));
+  const read = async (query) => (await (await hub.fetch(request(`https://hub.example/api/devices${query}`, headers))).json()).devices[0];
+  const [full, light] = [await read(''), await read('?sessions=0')];
+  assert.equal(Object.keys(full.periods.today.sessions).length, 1);
+  for (const period of Object.values(full.periods)) delete period.sessions;
+  assert.deepEqual(light, full);
+});

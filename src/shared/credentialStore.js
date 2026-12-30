@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { LIMIT_PROVIDER_ACCOUNTS, providerCredentialSettingPaths } = require('./limits/accounts');
+const { replaceFileSync } = require('./replaceFile');
 
 const CREDENTIALS_VERSION = 1;
 const SETTINGS_MIGRATION_VERSION = 1;
@@ -170,7 +171,8 @@ function writePrivateJsonAtomic(filePath, value, options = {}) {
     fsApi.fsyncSync(descriptor);
     fsApi.closeSync(descriptor);
     descriptor = null;
-    fsApi.renameSync(temporary, filePath);
+    if (options.replace) options.replace(temporary, filePath, fsApi);
+    else fsApi.renameSync(temporary, filePath);
     renamed = true;
     if (process.platform !== 'win32') {
       directoryDescriptor = fsApi.openSync(directory, constants.O_RDONLY);
@@ -212,12 +214,16 @@ function credentialSettingsForRenderer(settings, options = {}) {
   return out;
 }
 
+function writeSettingsJsonAtomic(filePath, value) {
+  writePrivateJsonAtomic(filePath, value, { replace: replaceFileSync });
+}
+
 function persistSettingsAndCredentials({
   store,
   settingsPath,
   settings,
   previousSettings,
-  writeSettings = writePrivateJsonAtomic
+  writeSettings = writeSettingsJsonAtomic
 }) {
   const previousDocument = store.readDocument();
   let credentialsCommitted = false;
@@ -280,7 +286,7 @@ class CredentialStore {
 
   writeDocument(document) {
     const normalized = normalizeDocument(document);
-    writePrivateJsonAtomic(this.filePath, normalized, { fs: this.fs });
+    writePrivateJsonAtomic(this.filePath, normalized, { fs: this.fs, replace: replaceFileSync });
     return normalized;
   }
 
@@ -321,6 +327,18 @@ class CredentialStore {
     }
     document.migrations.settings = SETTINGS_MIGRATION_VERSION;
     return this.writeDocument(document);
+  }
+
+  readLeaderboardKey() {
+    const value = valueAt(this.readDocument().credentials, ['leaderboard', 'uploadKey']);
+    return typeof value === 'string' ? value : '';
+  }
+
+  writeLeaderboardKey(key) {
+    const document = this.readDocument();
+    if (key) setValueAt(document.credentials, ['leaderboard', 'uploadKey'], key);
+    else deleteValueAt(document.credentials, ['leaderboard']);
+    this.writeDocument(document);
   }
 
   readClaudeWebCredential(id, document = this.readDocument()) {
@@ -453,5 +471,6 @@ module.exports = {
   persistSettingsAndCredentials,
   readRegularFileNoFollow,
   stripCredentialSettings,
-  writePrivateJsonAtomic
+  writePrivateJsonAtomic,
+  writeSettingsJsonAtomic
 };

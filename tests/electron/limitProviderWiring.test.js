@@ -19,6 +19,7 @@ const { LIMIT_PROVIDER_SETTING_KEYS, limitsConfigFromSettings, classifySettingsC
 const { LIMIT_PROVIDER_IDS } = require('../../src/shared/limits/providers');
 const { isAllowedVerificationUrl } = require('../../src/shared/providers/copilot/deviceFlow');
 const { isAllowedCodexLoginUrl } = require('../../src/shared/providers/codex/login');
+const { isAllowedAntigravityLoginUrl } = require('../../src/electron/providers/antigravity/cliLogin');
 const { SERVICE_STATUS_PROVIDERS } = require('../../src/electron/serviceStatus');
 const { limitProviderUrlAllowed } = require('../../src/shared/limits/accounts');
 const { LIMIT_PROVIDER_REGISTRY, LIMIT_PROVIDER_FETCHERS } = require('../../src/shared/limits/registry');
@@ -433,6 +434,7 @@ test('the external URL allowlist admits exactly the provider consoles it should'
       process: { env: {} },
       isAllowedVerificationUrl,
       isAllowedCodexLoginUrl,
+      isAllowedAntigravityLoginUrl,
       limitProviderUrlAllowed,
       STATUS_PAGE_HOSTS: evalTopLevel(mainSource, 'const STATUS_PAGE_HOSTS = ', '\nconst diagnosticJournal', { URL, SERVICE_STATUS_PROVIDERS })
     }
@@ -475,6 +477,7 @@ test('the external URL allowlist admits exactly the provider consoles it should'
     'https://bailian.console.aliyun.com/cn-beijing',
     'https://modelstudio.console.alibabacloud.com/ap-southeast-1',
     'https://codex-resets.com/',
+    'https://accounts.google.com/o/oauth2/auth?client_id=x',
     'https://status.claude.com/',
     'https://status.openai.com/',
     'https://status.cursor.com/',
@@ -512,6 +515,8 @@ test('the external URL allowlist admits exactly the provider consoles it should'
   assert.deepEqual(cursorUrls, ['https://cursor.com']);
 
   const denied = [
+    'https://accounts.google.com/',
+    'https://accounts.google.com.evil.example/o/oauth2/auth',
     'https://claude.ai/',
     'https://claude.ai/login',
     'https://cursor.com/other',
@@ -651,12 +656,12 @@ test('declarative account status keys are projected and refreshed from forms', (
 test('every provider with an account panel has its group and status markup in index.html', () => {
   const nodes = evalTopLevel(appSource, 'const LIMIT_PROVIDER_ACCOUNT_NODES = {', '\nconst TRAY_ICON_VARIANTS');
   const groupIds = Object.fromEntries(Object.entries(nodes).map(([provider, node]) => [provider, node.group]));
-  // Not every catalog provider has a hand-written panel: grok and kiro
+  // Not every catalog provider has a hand-written panel: grok, hermes and kiro
   // take their credentials from the tool itself, and the account-form providers
   // get theirs generated. The map is the list of those whose markup is static.
   assert.deepEqual(
     LIMIT_PROVIDER_IDS.filter((provider) => !groupIds[provider]).sort(),
-    ['grok', 'kiro', ...limitAccountFormsForRenderer().map(({ id }) => id)].sort()
+    ['grok', 'hermes', 'kiro', ...limitAccountFormsForRenderer().map(({ id }) => id)].sort()
   );
   for (const [provider, id] of Object.entries(groupIds)) {
     assert.ok(LIMIT_PROVIDER_IDS.includes(provider), `${provider} is a catalog id`);

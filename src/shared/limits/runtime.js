@@ -1119,6 +1119,13 @@ function createLimitsRuntime(initialOptions = {}, deps = {}) {
         continue;
       }
       const identityKeys = matchingIdentityKeys(lane, normalized);
+      if (provider === 'antigravity' && reason === 'cli-account-retired') {
+        // The same account can have a linked or local RPC reading. Keep those.
+        for (const identityKey of identityKeys) {
+          const state = lane.identities.get(identityKey);
+          if ((state?.lastGood || state?.lastAttempt?.row)?.source !== 'cli') identityKeys.delete(identityKey);
+        }
+      }
       resetRetryPolicy(lane);
       for (const identityKey of identityKeys) {
         lane.accountRevisions.set(identityKey, (lane.accountRevisions.get(identityKey) || 0) + 1);
@@ -1128,6 +1135,10 @@ function createLimitsRuntime(initialOptions = {}, deps = {}) {
         if (provider === 'alibaba' && reason === 'settings-change' && state?.alibabaCliLastGood) {
           state.lastGood = state.alibabaCliLastGood;
           state.lastAttempt = state.alibabaCliLastAttempt;
+        } else if (provider === 'antigravity' && ['account-state', 'account-removed', 'settings-change'].includes(reason)
+          && (state?.lastGood || state?.lastAttempt?.row)?.source === 'cli') {
+          // A saved OAuth credential can share the current CLI account key.
+          delete state.antigravityOAuthLastGood;
         } else lane.identities.delete(identityKey);
         const pending = lane.pending.get(identityKey);
         finishIntent(pending, { superseded: true, reason });

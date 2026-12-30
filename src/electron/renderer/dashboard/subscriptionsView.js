@@ -104,14 +104,15 @@
     }
 
     // Usage at API prices for one provider since `from`: the running month from
-    // the live stats, earlier months from the history's monthly rollup.
-    function providerUsageUsd(providerId, from) {
-      const today = subscriptionApi.todayString();
+    // the live stats, earlier months from the history's monthly rollup. A
+    // finished year stops at its last month.
+    function providerUsageUsd(providerId, from, finishedYear = 0) {
+      const today = finishedYear ? `${finishedYear + 1}-01-01` : subscriptionApi.todayString();
       return subscriptionApi.providerUsageUsd({
         providerId,
         from: from || `${today.slice(0, 7)}-01`,
         today,
-        monthClientCosts: deps.getStats()?.periods?.month?.clientCosts || {},
+        monthClientCosts: finishedYear ? {} : deps.getStats()?.periods?.month?.clientCosts || {},
         monthly: deps.getHistory?.()?.monthly,
         daily: deps.getHistory?.()?.daily,
         providerOf: (client) => limitProviders?.limitProviderForClient?.(client)
@@ -759,7 +760,6 @@
       // The picked day's highlight is a state change and lands at once.
       const listKey = viewState.calendarDay && byDay.has(viewState.calendarDay) ? viewState.calendarDay : '';
       const previous = { month: view.calendarMonthShown, list: view.calendarListKey, card: view.calendarCardEl };
-      const fromHeight = previous.card?.isConnected ? previous.card.getBoundingClientRect().height : 0;
       // A redraw that shows the same list keeps where it was scrolled to.
       const scrollTop = previous.list === listKey ? previous.card?.querySelector('.dash-subs-calendar-list')?.scrollTop || 0 : 0;
       if (scrollTop) queueMicrotask(() => { body.scrollTop = scrollTop; });
@@ -777,15 +777,6 @@
         if (previous.list !== listKey) {
           for (const node of [listHead, body]) node.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 160, easing: 'ease-out' });
         }
-        // Measured once the card is in place, before it paints.
-        queueMicrotask(() => {
-          if (!card.isConnected || !fromHeight) return;
-          const toHeight = card.getBoundingClientRect().height;
-          if (Math.abs(toHeight - fromHeight) < 1) return;
-          card.style.overflow = 'hidden';
-          card.animate([{ height: `${fromHeight}px` }, { height: `${toHeight}px` }], { duration: 250, easing: 'cubic-bezier(0.4, 0, 0.2, 1)' })
-            .finished.catch(() => {}).finally(() => { card.style.overflow = ''; });
-        });
       }
       return card;
     }
@@ -1038,6 +1029,7 @@
       // Most controls are rebuilt, and pushes redraw the pane every few seconds
       // while tokens are being used; the keyboard stays where it was.
       const focus = focusedControl(container);
+      const settle = !entry && view.top ? deps.heightMotion?.capture(view.calendarCardEl) : null;
       if (entry && view.chart) {
         view.chart.drawn = false;
         view.chartMotion = true;
@@ -1150,10 +1142,47 @@
       placeChildren(container, [...nodes, view.top, view.catalog]);
       restoreFocus(container, focus);
       drawChart({ animate: view.chartMotion });
+      settle?.(view.calendarCardEl);
       view.chartMotion = false;
     }
 
-    return { render, saveList, getAccounts, getAccountChoices, getList, refreshTooltip };
+    /**
+     * A first payment mid-month leaves out that month's days before it, and only
+     * the detailed days can be left out. Without them the usage would be too high.
+     * @param {string} from
+     */
+    function canStartOn(from) {
+      const { daily, dailyTotals } = deps.getHistory?.() || {};
+      const detailed = new Set((daily || []).map((row) => row.date));
+      return !(dailyTotals || []).some((row) => row.tokens > 0 && row.date >= `${from.slice(0, 7)}-01` && row.date < from && !detailed.has(row.date));
+    }
+
+    /** @param {any[]} list @param {number} year */
+    function finishedYearValue(list, year) {
+      let known = true;
+      const value = subscriptionApi.subscriptionValue(list, {
+        scope: 'year', today: `${year}-12-31`, currencyApi: deps.currencyApi,
+        usageUsd: (id, from) => {
+          const usage = providerUsageUsd(id, from, year);
+          if (usage) known &&= canStartOn(from);
+          return usage;
+        }
+      });
+      return known ? value : null;
+    }
+
+    /** Each year's subscriptions against the usage they covered. A year without a return is null. */
+    function getYearValues() {
+      const today = subscriptionApi.todayString();
+      const thisYear = Number(today.slice(0, 4));
+      const list = getList();
+      const years = new Set([thisYear, ...(deps.getHistory?.()?.monthly || []).map((bucket) => Number(String(bucket?.month).slice(0, 4)))]);
+      return Object.fromEntries([...years].filter((year) => year <= thisYear).map((year) => [year, year === thisYear
+        ? subscriptionValue(list, today, 'year')
+        : finishedYearValue(list, year)]));
+    }
+
+    return { render, saveList, getAccounts, getAccountChoices, getList, getYearValues, refreshTooltip };
   }
 
   return { createDashboardSubscriptionsController };

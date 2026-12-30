@@ -413,6 +413,12 @@ test('a worker error reaches the owner with its code intact', async () => {
   FakeWorker.last().emit('message', { type: 'error', message: 'ENOSPC: no space left', code: 'ENOSPC' });
   assert.equal(seen.length, 1);
   assert.equal(seen[0].code, 'ENOSPC');
+  FakeWorker.last().emit('message', {
+    type: 'error', message: 'refused', code: 'FSEVENTS_LIMIT', directoryWatches: 4097, fileWatches: 12
+  });
+  assert.equal(seen[1].code, 'FSEVENTS_LIMIT');
+  assert.equal(seen[1].directoryWatches, 4097);
+  assert.equal(seen[1].fileWatches, 12);
 });
 
 // On macOS the worker can report the initial crawl complete before the native
@@ -690,6 +696,54 @@ test('the watch process exits when the thread that owns it is terminated', { ski
     );
   } finally {
     await owner.terminate();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the watch process caps its V8 young-generation semi-space', async () => {
+  const root = tmpTree();
+  const probePath = path.join(root, 'probe-worker.js');
+  fs.writeFileSync(probePath, `
+    const v8 = require('node:v8');
+    process.on('message', (message) => {
+      if (message?.type !== 'configure') return;
+      // Allocate transient buffers so V8 expands new_space up to its configured ceiling.
+      let sink = 0;
+      for (let i = 0; i < 4000; i += 1) sink += Buffer.alloc(4096).length;
+      const newSpace = v8.getHeapSpaceStatistics().find((space) => space.space_name === 'new_space');
+      process.send({
+        type: 'event',
+        revision: message.revision,
+        event: 'probe',
+        filePath: JSON.stringify({ execArgv: process.execArgv, newSpaceBytes: newSpace?.space_size || 0, sink })
+      });
+    });
+  `);
+  const coordinator = withoutEnv(() => createWatcherCoordinator({ workerPath: probePath }));
+  let reported = null;
+  let failed = null;
+  const host = coordinator.acquire(
+    { dirs: [root], clients: 'claude' },
+    {
+      onEvent(_event, payload) {
+        reported = JSON.parse(payload);
+      },
+      onError(error) {
+        failed = error;
+      }
+    }
+  );
+  try {
+    assert.ok(
+      await until(() => reported !== null || failed !== null, 10000),
+      'probe worker timed out'
+    );
+    if (failed) throw failed;
+    assert.ok(reported.execArgv.includes('--max-semi-space-size=4'));
+    assert.ok(reported.newSpaceBytes > 0 && reported.newSpaceBytes <= 8 * 1024 * 1024);
+  } finally {
+    host.close({ skipClose: true });
+    await until(() => !coordinator.inspect().hasWorker, 5000);
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

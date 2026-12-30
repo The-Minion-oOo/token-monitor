@@ -110,6 +110,42 @@ test('a hidden floating-bubble state update changes state without touching DOM',
   assert.equal(scheduledRenders, 1);
 });
 
+test('collapse and expansion update the leaderboard visibility once per transition', () => {
+  const state = { windowVisible: true, floatingBubble: { collapsed: false } };
+  const classes = new Set();
+  const classList = { toggle(name, enabled) { if (enabled) classes.add(name); else classes.delete(name); } };
+  const visible = [];
+  const apply = rendererFunction('applyFloatingBubbleState', 'const BUBBLE_CONTENT_VALUES', {
+    state, document: { documentElement: { classList }, body: { classList } },
+    isRendererWindowHidden: () => false, syncPluginTrayDemand() {}, syncPluginLimitsDemand() {},
+    els: {}, t: key => key, recapInvite: { putAside() {} },
+    leaderboardView: { visibilityChanged() {
+      assert.equal(classes.has('floating-bubble-collapsed-left'), state.floatingBubble.collapsed);
+      visible.push(visibleStatsSurface(!state.windowVisible, state.floatingBubble.collapsed) === 'main');
+    } }
+  });
+  for (const collapsed of [true, true, false]) apply({ collapsed, side: 'left' }, { renderContent: false });
+  assert.deepEqual(visible, [false, true]);
+});
+
+test('an open recap invitation never covers the collapsed bubble', () => {
+  const classList = { toggle() {} };
+  let putAside = 0;
+  const applyFloatingBubbleState = rendererFunction('applyFloatingBubbleState', 'const BUBBLE_CONTENT_VALUES', {
+    document: { documentElement: { classList }, body: { classList } },
+    isRendererWindowHidden: () => false,
+    syncPluginTrayDemand() {}, syncPluginLimitsDemand() {},
+    state: { floatingBubble: { collapsed: false, side: null } },
+    els: {}, t: (key) => key,
+    leaderboardView: null,
+    recapInvite: { putAside() { putAside += 1; } }
+  });
+  applyFloatingBubbleState({ collapsed: false }, { renderContent: false });
+  assert.equal(putAside, 0);
+  applyFloatingBubbleState({ collapsed: true, side: 'left' }, { renderContent: false });
+  assert.equal(putAside, 1);
+});
+
 test('hidden payloads keep the latest state and tray updates before visible rendering resumes', () => {
   let hidden = true;
   let latestStats = null;
@@ -247,7 +283,7 @@ test('leaving Settings no longer needs a catch-up repaint', () => {
   // The main surface keeps rendering behind the overlay, so neither exit path
   // may repaint merely because Settings happened to be open.
   assert.doesNotMatch(settingsToggle, /render\(\)/);
-  assert.match(settingsToggle, /if \(settingsOpen\) \{\s+hideHomeTrendTooltip\(\);\s+resetMainViewSettings\(\);\s+syncSettingsForm\(\);\s+\} else \{/);
+  assert.match(settingsToggle, /if \(settingsOpen\) \{\s+if \(state\.viewSwitcherOpen\) setViewSwitcherOpen\(false\);\s+hideHomeTrendTooltip\(\);\s+resetMainViewSettings\(\);\s+syncSettingsForm\(\);\s+\} else \{/);
   assert.doesNotMatch(trayView, /settingsWasOpen/);
   // Tray navigation to the view already on screen still repaints, because it
   // clears the open session and nothing else redraws that.

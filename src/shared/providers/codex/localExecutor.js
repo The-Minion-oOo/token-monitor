@@ -8,11 +8,11 @@ const { createSubprocessTermination } = require('../../subprocessTermination');
 // can be identical on several computers. Never retain or log the command line.
 function executorIdsFromProcesses(text) {
   const ids = new Set();
-  // Desktop versions can put global config overrides before the subcommand.
-  // Admit only assignment-valued -c/--config options, not arbitrary argv which
-  // could contain an exec-server command as another subcommand's argument.
+  // Desktop versions can put global config overrides and feature flags before
+  // the subcommand. Admit only assignment-valued config and named features,
+  // not arbitrary argv which could contain a different subcommand's argument.
   const assignment = String.raw`(?:[A-Za-z0-9_.-]+=(?:\\"|[^\s"']|"(?:[^"\\]|\\.)*"|'[^']*')+|"[A-Za-z0-9_.-]+=(?:[^"\\]|\\.)*"|'[A-Za-z0-9_.-]+=[^']*')`;
-  const executor = new RegExp(`^\\s*(?:"(?:[^"]*[\\\\/])?codex(?:\\.exe)?"|(?:[^\\s"]*[\\\\/])?codex(?:\\.exe)?)(?:\\s+(?:-c|--config)\\s+${assignment})*\\s+exec-server\\s`);
+  const executor = new RegExp(`^\\s*(?:"(?:[^"]*[\\\\/])?codex(?:\\.exe)?"|(?:[^\\s"]*[\\\\/])?codex(?:\\.exe)?)(?:\\s+(?:(?:-c|--config)\\s+${assignment}|--(?:enable|disable)\\s+[A-Za-z0-9_][A-Za-z0-9_.-]*))*\\s+exec-server\\s`);
   for (const line of String(text || '').split(/\r?\n/)) {
     const command = line.match(executor);
     if (!command) continue;
@@ -86,4 +86,24 @@ function localThreadEnvironment(thread, executorIds) {
   return { environmentId: environment.environmentId, cwd: environment.cwd };
 }
 
-module.exports = { DOTS_ORIGINATORS, executorIdsFromProcesses, localExecutorIds, localThreadEnvironment };
+const CLOUD_ORIGINATOR = 'codex_cloud';
+
+// Cloud tasks run on OpenAI's servers and are listed for every device on the
+// account. Only tasks this computer's desktop app created are eligible, so each
+// cloud task is counted by at most one device.
+function cloudThreadEnvironment(thread, createdHere) {
+  if (thread?.originator !== CLOUD_ORIGINATOR || thread.threadSource !== 'user'
+    || thread.path || thread.ephemeral || typeof thread.id !== 'string' || !thread.id
+    || !createdHere.has(thread.id) || typeof thread.model !== 'string' || !thread.model) return null;
+  const environments = thread.environments;
+  if (!Array.isArray(environments) || environments.length !== 1) return null;
+  const environment = environments[0];
+  if (typeof environment?.environmentId !== 'string' || !environment.environmentId
+    || typeof environment.cwd !== 'string' || !environment.cwd) return null;
+  return { environmentId: environment.environmentId, cwd: environment.cwd };
+}
+
+module.exports = {
+  CLOUD_ORIGINATOR, DOTS_ORIGINATORS,
+  cloudThreadEnvironment, executorIdsFromProcesses, localExecutorIds, localThreadEnvironment
+};

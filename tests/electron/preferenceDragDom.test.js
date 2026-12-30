@@ -365,8 +365,9 @@ test('unavailable Limits does not let the last visible view be hidden', () => {
   const shown = [];
   const hidden = [];
   const inspectors = [];
+  const options = ['home', 'limits', 'status'].map((id) => ({ id }));
   const context = {
-    VIEW_DISPLAY_OPTIONS: ['home', 'limits', 'status'].map((id) => ({ id })),
+    VIEW_DISPLAY_OPTIONS: options, viewDisplayOptions: () => options,
     viewDisplayPreferencesApi: require('../../src/electron/renderer/viewDisplayPreferences'),
     state: { mainSettingsView: 'home', settings: { hiddenViews: 'status' } },
     document: { activeElement: null },
@@ -599,12 +600,12 @@ test('main section holds views; appearance is its own section; window holds beha
   const hideAppIconOptionsIndex = presenceGroup.indexOf('id="hideAppIconOptions"');
   assert.ok(hideAppIconOptionsIndex > hideAppIconIndex, 'the app-icon note should belong to its toggle');
   assert.doesNotMatch(presenceGroup, /id="hideAppIconInput"[\s\S]{0,400}?settings-item-desc/);
-  // Electron exposes skipTaskbar on Windows and macOS only, so the row must not
-  // reach Linux, where it would save a setting that changes nothing. It starts
-  // hidden so an unknown platform never flashes an unsupported control.
+  // Windows, macOS, and Linux X11/XWayland can hide the Dock/taskbar entry,
+  // while native Wayland cannot. The row starts hidden so an unsupported
+  // environment never flashes a dead control before appInfo lands.
   assert.match(presenceGroup, /id="hideAppIconRow"[^>]*class="[^"]*hidden"/);
   const app = readRendererFile('app.js');
-  assert.match(app, /const supported = platform === 'win32' \|\| platform === 'darwin';/);
+  assert.match(app, /const supported = typeof state\.appInfo\?\.skipTaskbarSupported === 'boolean'\s*\?\s*state\.appInfo\.skipTaskbarSupported\s*:\s*\(platform === 'win32' \|\| platform === 'darwin'\);/);
   assert.match(app, /const applies = supported && showTrayIcon && !trayMode;/);
   assert.doesNotMatch(
     presenceGroup,

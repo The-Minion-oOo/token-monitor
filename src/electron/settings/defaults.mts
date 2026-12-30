@@ -40,6 +40,7 @@ export function createDefaultSettings({ env, platform, getDefaultDeviceId }: Def
     hubProfiles: [],
     activeHubProfileId: '',
     hubHostPort: Math.max(1, Math.min(65535, Number(env.TOKEN_MONITOR_PORT) || HUB_DEFAULT_PORT)),
+    hubHostHttpsUrl: '',
     // Default to TOKEN_MONITOR_SECRET so agents that already trust this env
     // value (matching what the CLI hub uses) can connect to the widget's
     // embedded hub without a fresh round of credential sharing. Falls back
@@ -167,13 +168,18 @@ export function createDefaultSettings({ env, platform, getDefaultDeviceId }: Def
     pluginContentSelections: {},
     pluginContentOrder: {},
     lastViewState: { period: 'today', breakdown: 'home' },
+    recapSeenYear: '',
+    recapLaterYear: '',
+    leaderboardInvite: '',
     discordRpcEnabled: false,
+    systemMonitorEnabled: false,
     deviceId: env.TOKEN_MONITOR_DEVICE_ID || getDefaultDeviceId(),
     deviceIconOverrides: {},
     icloudWriterId: '',
     lastPostedDeviceId: '',
     clients: clientTracking.clientsCsvForSetting(env.TOKEN_MONITOR_CLIENTS),
     codexDotsEnabled: env.TOKEN_MONITOR_CODEX_LOCAL_USAGE === '1',
+    codexCloudEnabled: env.TOKEN_MONITOR_CODEX_CLOUD_USAGE === '1',
     codexDotsVisible: true,
     customScanPaths: {},
     clientDisplayOrder: '',
@@ -257,10 +263,14 @@ export function createDefaultSettings({ env, platform, getDefaultDeviceId }: Def
     windowBounds: null,
     windowMaximized: false,
     zoomFactor: 1,
+    onboardingCompleted: false,
+    onboardingVersion: 0,
     showTrayIcon: true,
     trayMode: false,
     hideAppIcon: false,
-    trayContent: 'tokens',
+    // Only macOS draws text beside the tray icon. Elsewhere a usage preset would
+    // just swap the app icon for the top tool's.
+    trayContent: platform === 'darwin' ? 'tokens' : 'icon',
     trayCustomLayout: trayLayout.createDefaultTrayLayout(),
     showTrayProviderBadge: false,
     windowToggleShortcut: '',
@@ -280,17 +290,18 @@ export function createDefaultSettings({ env, platform, getDefaultDeviceId }: Def
   };
 }
 
-// Only expose defaults with a reset control. Resetting the mode leaves the
-// saved fixed interval intact.
+// Only expose defaults with a reset control. Reset is for tuning how something
+// looks or behaves. Choices about whether to use a feature, integration or data
+// source have none, nor do personal choices like language. Resetting the mode
+// leaves the saved fixed interval intact.
 export function resettableSettingsDefaults(defaults: ReturnType<typeof createDefaultSettings>) {
   const keys = [
-    'language', 'startAtLogin', 'automaticAppUpdates', 'discordRpcEnabled',
-    'periodMonthMode', 'currency', 'heatmapMetric', 'homeActiveDaysWindow', 'showExactHomeTrendTokens',
+    'periodMonthMode', 'heatmapMetric', 'homeActiveDaysWindow', 'showExactHomeTrendTokens',
     'homeModuleCounts', 'homeLimitDisplayMode', 'showHomeLimitBars', 'showHomeLimitProviderNames', 'homeLimitAccountCount',
     'homeVendorColors', 'homeSessionDisplayMode',
     'historyIntervalMs', 'sessionContextMetric', 'limitsHistoryOpenMode', 'modelRankingMetric', 'serviceStatusRefreshMs',
     'windowBehavior', 'keepAboveTaskbar', 'floatingBubbleTrigger', 'floatingBubbleContent',
-    'hideAppIcon', 'trayContent', 'showTrayProviderBadge',
+    'trayContent', 'showTrayProviderBadge',
     'edgeDockMode', 'edgeDockTriggerRange', 'edgeDockAllDisplays', 'edgeDockSide', 'edgeDockSize', 'edgeDockCustomScale',
     'edgeDockBubbleSize', 'edgeDockBubbleCustomScale', 'edgeDockMacBackdrop', 'edgeDockWindowsBackdrop',
     'edgeDockRunningIndicatorEnabled', 'edgeDockWarnColors', 'edgeDockHistoryOpenMode', 'edgeDockHaptic',
@@ -301,7 +312,7 @@ export function resettableSettingsDefaults(defaults: ReturnType<typeof createDef
     'showCompactTotalTokens', 'detailTokensUseCompactUnits', 'compactTokenUnits', 'showLiveTokenRate', 'liveTokenRateScope',
     'settingsInTitlebar', 'showLiveDot', 'showToolIcons', 'titleIconOnly',
     'collectionMode', 'exportIntervalMs',
-    'showLimitSource', 'showLimitUsed', 'workbuddyQuotaTotalEnabled', 'syncUploadIntervalMs'
+    'showLimitSource', 'showLimitUsed', 'syncUploadIntervalMs'
   ] as const;
   return {
     ...Object.fromEntries(keys.map(key => [key, defaults[key]])),

@@ -30,9 +30,9 @@ const limitWindowsViewApi = window.TokenMonitorLimitWindowsView;
 const subscriptionDisplayApi = window.TokenMonitorSubscriptionDisplay;
 const subscriptionTextApi = window.TokenMonitorSubscriptionText;
 const { limitFillPercent, limitModeSuffix } = window.TokenMonitorLimitDisplayMode;
-const codexAccountControlApi = window.TokenMonitorCodexAccountControl;
+const accountControlApi = window.TokenMonitorAccountControl;
 const { activateOnPress } = window.TokenMonitorPressActivation;
-const { clientColors, modelColor, modelVendorFor } = window.TokenMonitorUsageCharts;
+const { clientColors, limitProviderBrandColor, modelColor, modelVendorFor } = window.TokenMonitorUsageCharts;
 const { UNATTRIBUTED_KEY } = window.TokenMonitorUsageAttributionRows;
 const { LIMIT_PROVIDER_IDS, LIMIT_PROVIDER_LABELS } = window.TokenMonitorLimitProviders;
 const { CLIENT_LABELS } = window.TokenMonitorClientCatalog;
@@ -179,7 +179,8 @@ function pluginCard(cell) {
   return card;
 }
 
-const codexAccountControl = codexAccountControlApi.createCodexAccountControl({
+const codexAccountControl = accountControlApi.createAccountControl({
+  providerLabel: 'Codex',
   document,
   requestAnimationFrame,
   translate: t,
@@ -294,7 +295,7 @@ function limitProviderColor(id) {
   const module = pluginQuotaMetadata(id);
   if (module) return pluginViewsApi.presentationColor(module.presentation, clientColors);
   if (id === 'factory') return clientColors.droid;
-  return clientColors[id] || clientColors.default;
+  return limitProviderBrandColor(id);
 }
 
 function providerLabel(id) {
@@ -589,11 +590,13 @@ async function readDockHistory(key, interactive, expansion = null) {
   const pending = { ...request, expansion };
   pendingHistory = pending;
   try {
-    // A quota publication can supersede a read without invalidating the account.
+    // A quota publication or settings change can supersede a read without
+    // invalidating the account.
     while (pendingHistory === pending && (!expansion || inlineHistory === expansion)) {
+      pending.invalidated = false;
       const data = await bridge.readLimitHistory(request);
       if (pendingHistory !== pending || (expansion && inlineHistory !== expansion)) return;
-      if (data === undefined) continue;
+      if (pending.invalidated || data === undefined) continue;
       if (data && expansion) expansion.data = data;
       else if (data) inlineHistory = { data, interactive };
       else if (inlineHistory?.data.key === key) inlineHistory = null;
@@ -1068,6 +1071,7 @@ function cacheHitDetail(cell) {
 }
 
 function statLabel(metric) {
+  if (metric.startsWith('sys')) return window.SystemMonitor.label(metric);
   if (metric === 'liveRate') return t('edgeDock.stat.liveRate');
   if (metric === presentation.SESSIONS_METRIC) return t('edgeDock.sessions');
   return t(`edgeDock.period.${metric}`);
@@ -1089,6 +1093,7 @@ function formatRailCost(value, unpricedTokens) {
   }
   const symbol = currencyApi.CURRENCY_RATES[code].symbol;
   const digits = Math.min(currencyApi.currencyFractionDigits(code), amount >= 100 ? 0 : amount >= 10 ? 1 : 2);
+  if (digits === 2) return currencyApi.formatCurrencyAmount(amount, code);
   return `${symbol}${amount.toFixed(digits)}`;
 }
 
@@ -1145,15 +1150,39 @@ function runningMarksNode(cell, now = Date.now()) {
 // Caption, tokens, and the period's cost in a smaller line beneath: one item
 // per period rather than separate token and cost items, since the two are read
 // together. Usage has no quota to measure against, so it gets text, not a ring.
-function statCellNode(cell) {
-  const node = el('div', 'edge-dock-cell edge-dock-cell-stat');
+function statCellNode(cell, rollSnapshot) {
+  const node = el('div', 'edge-dock-cell');
   node.dataset.metric = cell.metric;
+  if (cell.metric.startsWith('sys')) {
+    if (cell.metric === 'sysFleet') node.classList.add('edge-dock-cell-stat');
+    node.append(window.SystemMonitor.meter('rail', cell.metric, ringNode));
+    return node;
+  }
+  node.classList.add('edge-dock-cell-stat');
   node.append(el('span', 'edge-dock-stat-label', statShortLabel(cell)));
   if (cell.metric === 'liveRate') {
     node.classList.toggle('is-idle', cell.idle === true);
     node.setAttribute('aria-description', t('edgeDock.rate.switch'));
-    node.append(markRoll(el('span', 'edge-dock-stat-value', cell.rate === null || cell.rate === undefined ? '—' : formatRate(cell.rate)),
-      `${cell.id}:value`, cell.rate, formatRate));
+    const rate = markRoll(el('span', 'edge-dock-stat-value', cell.rate === null || cell.rate === undefined ? '—' : formatRate(cell.rate)),
+      `${cell.id}:value`, cell.rate, formatRate);
+    // Keep the integer reels across comparable updates. The normal roll owns
+    // its text nodes, so give that path a separate reconciliation identity.
+    const previous = rollSnapshot.get(rate.dataset.rollKey)?.text;
+    if (state.payload?.platform === 'darwin' && !cell.idle && !prefersReducedMotion()
+      && tokenNumberAnimationApi.normalize(appearance().tokenNumberAnimation) === 'roll'
+      && /^\d{1,4}$/.test(rate.dataset.rollText)
+      && (!previous || (/^\d+$/.test(previous) && previous.length === rate.dataset.rollText.length))) {
+      rate.dataset.domKind = 'rate-digits';
+      rate.replaceChildren(el('span', 'sr-only', rate.dataset.rollText));
+      for (const digit of rate.dataset.rollText) {
+        const place = el('span', 'rail-digit');
+        place.setAttribute('aria-hidden', 'true');
+        place.style.setProperty('--reading', digit);
+        place.append(el('span', 'rail-out'), el('span', 'rail-in'));
+        rate.append(place);
+      }
+    }
+    node.append(rate);
   } else if (cell.metric === presentation.SESSIONS_METRIC) {
     // Nothing running is a real reading, not a missing one, so the zero is
     // shown - muted, exactly as the live-rate cell mutes its own idle state.
@@ -1499,10 +1528,11 @@ function sweepRingsIn() {
     animation.pause();
     runs.push({ animation, delay });
   };
-  for (const cell of railNode.querySelectorAll('.edge-dock-cell[data-ring-motion-key]')) {
+  for (const cell of railNode.querySelectorAll('.edge-dock-cell[data-ring-motion-key], system-meter[mode=rail][data-ring-remaining]')) {
     const circle = cell.querySelector('.edge-dock-ring-fill');
     const remaining = Number(cell.dataset.ringRemaining);
-    const distance = Math.abs(cell.offsetTop + cell.offsetHeight / 2 - half);
+    const slot = cell.closest('.edge-dock-cell');
+    const distance = Math.abs(slot.offsetTop + slot.offsetHeight / 2 - half);
     const delay = RING_SWEEP_DELAY_MS + Math.min(1, distance / half) * RING_SWEEP_SPREAD_MS;
     // An empty ring has no arc to draw, but its figure still arrives with the wave.
     if (circle?.animate && remaining > 0) hold(circle.animate([
@@ -1562,7 +1592,7 @@ function renderRail(payload) {
   const rollSnapshot = railNumberRoll.capture(railNode);
   const nodes = [];
   (payload.cells || []).forEach((cell, index) => {
-    const node = cell.kind === 'stat' ? statCellNode(cell) : cell.kind === 'plugin' ? pluginCellNode(cell, retainedPlugins.get(cell.id)?.dataset.pluginRef === cell.ref ? retainedPlugins.get(cell.id) : null) : providerCellNode(cell);
+    const node = cell.kind === 'stat' ? statCellNode(cell, rollSnapshot) : cell.kind === 'plugin' ? pluginCellNode(cell, retainedPlugins.get(cell.id)?.dataset.pluginRef === cell.ref ? retainedPlugins.get(cell.id) : null) : providerCellNode(cell);
     node.dataset.cellId = cell.id;
     node.dataset.key = cell.id;
     node.dataset.index = String(index);
@@ -2059,6 +2089,10 @@ function appendLiveRate(card, cell) {
 
 function statCard(cell) {
   const card = el('section', 'edge-dock-card');
+  if (cell.metric.startsWith('sys')) {
+    card.append(window.SystemMonitor.meter('bubble',cell.metric));
+    return card;
+  }
   if (cell.metric === 'liveRate') {
     appendLiveRate(card, cell);
     return card;
@@ -2542,7 +2576,7 @@ function renderBubble(payload) {
       animateHistoryHeight(historyHost, 0, historyHost.getBoundingClientRect().height);
     }
   } else if (dockHistory) inlineHistoryView = paintedHistory = null;
-  const resizable = cell.kind === 'plugin' || card.dataset.historyExpanded === 'true' ? card : null;
+  const resizable = cell.kind === 'plugin' || cell.metric?.startsWith('sys') || card.dataset.historyExpanded === 'true' ? card : null;
   if (observedResizableCard !== resizable) {
     if (observedResizableCard) bubbleSizeObserver?.unobserve(observedResizableCard);
     observedResizableCard = resizable;
@@ -2585,8 +2619,22 @@ const notchRenderer = surface === 'notch'
 
 // ---- Wiring ---------------------------------------------------------------
 
+let pendingSystemRender;
 function render(payload) {
   if (!payload || payload.surface !== surface) return;
+  pendingSystemRender = null;
+  if (!window.SystemMonitor?.active && (payload.cell?.metric?.startsWith('sys') ||
+      payload.cells?.some(cell => cell.metric?.startsWith('sys')))) {
+    pendingSystemRender = payload;
+    void import('../systemMonitor/load.mjs').then(() => {
+      if (pendingSystemRender !== payload) return;
+      pendingSystemRender = null;
+      window.SystemMonitor.start();
+      window.SystemMonitor.visibility(root.classList.contains('is-surface-hidden'));
+      render(payload);
+    });
+    return;
+  }
   if (payload.reveal !== state.payload?.reveal || payload.cell?.id !== state.payload?.cell?.id
       || payload.appearance?.limitsHistoryOpenMode !== state.payload?.appearance?.limitsHistoryOpenMode) {
     inlineHistory = pendingHistory = null;
@@ -2617,7 +2665,11 @@ reducedMotionMedia?.addEventListener?.('change', () => {
 });
 if (dockHistory) {
   bridge.onLimitHistoryChanged(() => {
-    if (!inlineHistory || pendingHistory) return;
+    if (pendingHistory) {
+      pendingHistory.invalidated = true;
+      return;
+    }
+    if (!inlineHistory) return;
     const { data, interactive } = inlineHistory;
     void readDockHistory(data.key, interactive, inlineHistory).catch(() => {});
   });
@@ -2753,6 +2805,7 @@ function scheduleSelfRepaint() {
 bridge.onVisibility?.((payload) => {
   const hidden = payload?.hidden === true;
   root.classList.toggle('is-surface-hidden', hidden);
+  globalThis.SystemMonitor?.visibility(hidden);
   if (surface === 'notch') return;
   if (!hidden) repaintSelf();
   scheduleSelfRepaint();

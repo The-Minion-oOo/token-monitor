@@ -17,8 +17,8 @@ installInProcessWatchHost(test);
 
 const CASES = [
   { client: 'kilo', root: '.local/share/kilo',
-    keep: ['kilo.db', 'kilo.db-wal', 'kilo.db-shm'],
-    drop: ['runtime.log', 'cache/nested/blob', 'nested/kilo.db'], direct: true },
+    keep: ['kilo.db', 'kilo.db-wal'],
+    drop: ['kilo.db-shm', 'runtime.log', 'cache/nested/blob', 'nested/kilo.db'], direct: true },
   { client: 'kilo', root: '.config/Code/User/globalStorage/kilocode.kilo-code/tasks',
     keep: ['task/ui_messages.json', 'nested/task/ui_messages.json', 'task/api_conversation_history.json'],
     drop: ['task/runtime.log', 'task/checkpoint.git/objects/pack/file.pack'] },
@@ -43,7 +43,10 @@ const CASES = [
     drop: ['project/s/session.lock', 'runtime.db-shm', 'session.vnext.jsonl', 'session.v3.jsonl.zstd.tmp'] },
   { client: 'grok', root: '.grok/sessions',
     keep: ['project/s/updates.jsonl', 'project/s/summary.json', 'project/s/signals.json', 'project/s/events.jsonl'],
-    drop: ['project/s/history.sqlite', 'project/s/lock', 'project/s/chat_history.jsonl'] }
+    drop: ['project/s/history.sqlite', 'project/s/lock', 'project/s/chat_history.jsonl', 'project/s/usage.json'] },
+  { client: 'grok', root: '.grok/agent-host/sessions',
+    keep: ['session/usage.json', 'session/meta.json', 'session/grok-session-model'],
+    drop: ['session/history.sqlite', 'session/lock', 'session/updates.jsonl'] }
 ];
 
 for (const entry of CASES) {
@@ -266,6 +269,10 @@ for (const entry of [
     field: 'totalTokens', before: 100, after: 200 },
   { client: 'grok', root: '.grok/sessions/project/session', source: 'updates.jsonl', sidecar: 'events.jsonl',
     field: 'model_id', before: 'model-one', after: 'model-two' },
+  { client: 'grok', root: '.grok/agent-host/sessions/session', source: 'usage.json', sidecar: 'meta.json',
+    field: 'model', before: 'grok-one', after: 'grok-two' },
+  { client: 'grok', root: '.grok/agent-host/sessions/session', source: 'usage.json', sidecar: 'grok-session-model',
+    field: 'model', before: 'grok-one', after: 'grok-two' },
   { client: 'claude', root: '.claude/projects/project/session/subagents', source: 'agent-one.jsonl', sidecar: 'agent-one.meta.json',
     field: 'agentType', before: 'explorer', after: 'reviewer' }
 ]) {

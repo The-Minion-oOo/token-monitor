@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { contentSecurityPolicyForRequest } = require('./contentSecurityPolicy');
 const { initializeHubProfiles, prepareHubProfilePatch } = require('./hubProfiles');
-const { app, BaseWindow, BrowserWindow, WebContentsView, clipboard, dialog, globalShortcut, ipcMain, nativeImage, nativeTheme, net, Notification, powerMonitor, protocol, screen, session, shell, systemPreferences, webContents } = require('electron');
+const { app, BaseWindow, BrowserWindow, WebContentsView, clipboard, ClipboardItem, dialog, globalShortcut, ipcMain, nativeImage, nativeTheme, net, Notification, powerMonitor, protocol, screen, session, shell, systemPreferences, webContents } = require('electron');
 // The renderer's 8 MiB semi-space keeps the long-lived widget lean.
 const RENDERER_JS_FLAGS = '--max-semi-space-size=8 --expose-gc';
 const existingJsFlags = app.commandLine.getSwitchValue('js-flags').trim();
@@ -23,7 +23,7 @@ const { createRetainedWindow, restoreRetainedWindowHost, captureRetainedWindowSt
 const { createIdleHeapCollector } = require('./idleHeap');
 const { autoUpdater } = require('electron-updater');
 const { defaultDeviceId, generateHubSecret, lanIpv4Addresses, loadDotEnv, readJson, sharedDataDir } = require('../shared/config');
-const { CredentialStore, hasCredentialSettings, persistSettingsAndCredentials, stripCredentialSettings, writePrivateJsonAtomic } = require('../shared/credentialStore');
+const { CredentialStore, hasCredentialSettings, persistSettingsAndCredentials, stripCredentialSettings, writeSettingsJsonAtomic } = require('../shared/credentialStore');
 const { installSafeStdout } = require('../shared/safeStdio');
 const { appVersion } = require('../shared/appVersion');
 const { macWidgetRuntimeSupport } = require('../shared/macSystemRequirements');
@@ -51,7 +51,7 @@ const { historyRowKey } = require('./limits/historyIdentity');
 const { createLimitsHistoryController } = require('./limits/historyController');
 const { LIMIT_PROVIDER_CATALOG: historyProviderCatalog } = require('../shared/limits/providers');
 const { isLimitWindowHidden: historyWindowHidden } = require('../shared/limits/usageItems');
-const { maskEmailAddress: historyMaskEmail } = require('./renderer/accountIdentity');
+const { maskEmailAddress: historyMaskEmail, withAccountDisplayNames } = require('./renderer/accountIdentity');
 const { vendorColors: historyVendorColors } = require('../shared/vendorPresentation');
 const {
   createDesktopHubFetch,
@@ -67,6 +67,7 @@ const {
 } = require('./networkProxy');
 const {
   expandedBoundsForCollapse,
+  keepIntendedSize,
   normalWindowBounds,
   persistWindowState,
   restoreWindowMaximized,
@@ -156,9 +157,20 @@ const {
 } = require('../shared/providers/antigravity/selfSync');
 const { deviceRecordFromAnchor, seedWithColdPreview } = require('../shared/anchorSeed');
 const { sendWhenRendererReady } = require('./deferredWindowSend');
-const { actionWindowForEvent, activateWindowAction, handoffWindow, showWindow } = require('./windowLifecycle');
+const { actionWindowForEvent, activateWindowAction, handoffWindow, shouldQuitOnWindowClosed, showWindow } = require('./windowLifecycle');
 const { applyInitialLimitProviderSeed } = require('./initialLimitProviderSeed');
 const { applyCodexAdditionalLimitsMigration } = require('./codexAdditionalLimitsMigration');
+const {
+  ONBOARDING_VERSION,
+  buildOnboardingCompletionPatch,
+  detectExistingUserArtifacts,
+  extractDiscoveredTools,
+  shouldShowFirstLaunchOnboarding
+} = require('./onboardingState.mts');
+const { createOnboardingController } = require('./onboardingWindow.mts');
+const { readMacNotchScreens } = require('./notch/screen');
+const { notchGeometry } = require('./notch/geometry');
+const { isWslInstalled } = require('../shared/wslUsage');
 const { applyActivityPatch, materializeActivity } = require('../shared/sessionActivityProjection');
 const { createDeviceRuntime } = require('../shared/usage/deviceRuntime');
 const { claimCollector } = require('../shared/usage/collectorLock');
@@ -288,10 +300,11 @@ const { createLocalArchivedSessionCounter } = require('./localArchivedSessionCou
 const { MIMO_PLATFORM_CONSOLE_URL } = require('../shared/providers/mimo/limits');
 
 const { deviceHistoryRevision, historyPreview, historyRevision } = require('../shared/history');
-const { completeHistorySource, resolveCompleteHistory, resolveCompleteHistoryWithDevices } = require('./historySource');
+const { completeHistorySource, resolveCompleteHistory, resolveCompleteHistoryWithDevices, resolveLeaderboardDevices, leaderboardHistoryState } = require('./historySource');
 const { fixedPeriodHistoryMeta } = require('./fixedPeriodHistory');
 const { readSessionDetailForPlatform, runSessionDetailWorker } = require('../shared/sessionDetailResolver');
 const { startDiscordRpc, stopDiscordRpc, updateDiscordRpc } = require('./discordRpc');
+const { connectLeaderboard, leaderboardUrl } = require('./leaderboard/index.mts');
 const {
   commitMacWidgetSnapshot,
   discardMacWidgetSnapshot,
@@ -417,9 +430,12 @@ const {
   normalizeInitialRendererViewState,
   moveFloatingBubbleBounds,
   applyWindowSizeLimits,
+  applyFloatingBubbleBounds,
+  floatingBubbleLayoutBounds,
   restoreFloatingBubbleWindow
 } = require('./floatingBubble.mts');
 const { applyWindowsChrome } = require('./windowsChrome');
+const { applyLinuxSkipTaskbar, supportsLinuxSkipTaskbar } = require('./linuxTaskbar');
 const { installWindowsNonActivatingInput } = require('./windowsNonActivatingInput');
 const { canUseEdgeDock, createEdgeDockController, edgeDockSupported } = require('./edgeDock/controller');
 const { createDockSessionExpiry } = require('./edgeDock/sessionExpiry.mts');
@@ -527,6 +543,7 @@ let mainWindow = null;
 let dashboardWindow = null;
 let dashboardWindowReady = false;
 let pendingDashboardWindowBounds = null;
+let previewZoomFactor = null;
 let settingsPath = null;
 let settings = null;
 let initialLimitProvidersPending = false;
@@ -640,7 +657,23 @@ function defaultLimitProviders() {
 }
 
 const { createAntigravityAccountService } = require('./providers/antigravity/accountService');
+const { createAntigravityCliAccountService } = require('./providers/antigravity/cliAccountService');
+const { createCliHomes } = require('./providers/antigravity/cliHomes');
+const { isAllowedAntigravityLoginUrl, loginWithAgy } = require('./providers/antigravity/cliLogin');
+const antigravityCliHomes = createCliHomes(path.join(app.getPath('userData'), 'managed-antigravity-homes'));
+if (gotLock) antigravityCliHomes.removeAbandoned();
 let antigravityAccountsOwner;
+let antigravityCliAccountsOwner;
+function antigravityCliAccountService() {
+  return antigravityCliAccountsOwner ||= createAntigravityCliAccountService({
+    homes: antigravityCliHomes,
+    login: async (signal, onUrl) => loginWithAgy(signal, {
+      homes: antigravityCliHomes, onUrl,
+      env: await resolveLimitsCliEnv(process.env, signal)
+    }),
+    readEmail: signal => require('../shared/providers/antigravity/cliQuota').readAntigravityCliEmail({ resolveLimitsCliEnv, signal })
+  });
+}
 function antigravityAccountService() {
   return antigravityAccountsOwner ||= createAntigravityAccountService({
     slotPersistence: ordinarySlotPersistence('antigravity'),
@@ -726,12 +759,18 @@ function removeCodexManagedAccount(...args) { return codexAccountService().remov
 function setCodexManagedAccountEnabled(...args) { return codexAccountService().setCodexManagedAccountEnabled(...args); }
 
 
+const { registerDashboardRecapIpc } = require('./dashboard/recapExportIpc.mts');
+const { registerDashboardRecapVideoIpc } = require('./dashboard/recapVideoExport.mts');
+let recapVideoExporter = null;
+const { normalizeRecapYear, recapSeasonYear } = require('./dashboard/recapInvite.mts');
+const { createWidgetInvites, registerWidgetInviteIpc } = require('./widgetInvites.mts');
 const { registerProviderAccountIpc } = require('./limits/providerAccountIpc.mts');
 const { createCursorAccountService } = require('./providers/cursor/accountService');
 let cursorAccountsOwner;
 function cursorAccountService() {
   return cursorAccountsOwner ||= createCursorAccountService({
     fetch: electronLimitsFetch(),
+    openExternal: (url) => shell.openExternal(url),
     getCursorDisabledAccountIds: () => settings?.cursorDisabledAccountIds,
     getCursorManualAccountIds: () => settings?.cursorManualAccountIds,
     setCursorDisabledAccountIds: value => { settings.cursorDisabledAccountIds = value; },
@@ -851,6 +890,8 @@ function electronLimitsDeps() {
   return {
     fetch: electronLimitsFetch(),
     resolveLimitsCliEnv,
+    antigravityCliBatchCount: () => antigravityCliAccountService().quotaBatchCount(),
+    antigravityCliQuota: (deps, includeSaved) => antigravityCliAccountService().readQuota(deps, includeSaved),
     mimoExchangeFetch: ensureMimoExchangeFetch(),
     museWebFetch: ensureMimoExchangeFetch(),
     claudeWebFetch: electronClaudeWebFetch,
@@ -907,7 +948,7 @@ let settingsLocalLimits = null;
 let settingsLimitsRevision = 0;
 let settingsLimitsPushQueued = false;
 function updateSettingsLocalLimits(limits) {
-  settingsLocalLimits = projectDesktopPlanLabels({ deviceId: settings.deviceId, limits, revision: ++settingsLimitsRevision });
+  settingsLocalLimits = projectDesktopPlanLabels({ deviceId: settings.deviceId, limits, revision: ++settingsLimitsRevision }, settings.limitAccountPresentation);
   if (settingsLimitsPushQueued) return;
   settingsLimitsPushQueued = true;
   // Limit rows commit before probe-finish. Send the result and the final probe
@@ -1090,6 +1131,19 @@ function normalizeHubPort(value, fallback = HUB_DEFAULT_PORT) {
   return n;
 }
 
+function normalizeHubHostHttpsUrl(value = '') {
+  if (typeof value !== 'string') throw new Error('Enter an HTTPS Hub address.');
+  const address = value.trim();
+  if (!address) return '';
+  if (/^https:\/\/[^\s\\/?#@]+\/?$/i.test(address)) {
+    try {
+      const url = new URL(address);
+      if (url.port !== '0') return `https://${url.hostname}:${url.port || '443'}`;
+    } catch (_) {}
+  }
+  throw new Error('Enter an HTTPS Hub address with only a hostname and optional port.');
+}
+
 function isBoundsOnScreen(bounds) {
   if (!bounds || typeof bounds.x !== 'number' || typeof bounds.y !== 'number') return false;
   try {
@@ -1141,6 +1195,28 @@ function canOutliveMainWindow(win) {
 
 function hasDependentAppWindow() {
   return BaseWindow.getAllWindows().some(win => win !== mainWindow && !canOutliveMainWindow(win));
+}
+
+let auxiliaryQuitCheckPending = false;
+
+// Other 'closed' listeners on the same window, such as the quota-history card
+// releasing its owner, run after the caller's. Judge the remaining windows
+// once they have all run.
+function quitIfOnlyAuxiliaryWindowsRemain() {
+  if (auxiliaryQuitCheckPending) return;
+  auxiliaryQuitCheckPending = true;
+  setImmediate(() => {
+    auxiliaryQuitCheckPending = false;
+    if (shouldQuitOnWindowClosed({
+      quitRequested,
+      mainWindowHibernated,
+      platform: process.platform,
+      windows: BaseWindow.getAllWindows(),
+      isAuxiliary: canOutliveMainWindow
+    })) {
+      app.quit();
+    }
+  });
 }
 
 // The widget is gone, but Chromium can retain its resources in the renderer
@@ -1523,7 +1599,7 @@ function maybeCollapseFloatingBubble(bounds) {
   const display = displayForBounds(bounds);
   if (!display) return false;
   const collapsedArea = collapsedAreaForDisplay(display);
-  const plan = floatingBubbleCollapsePlan(expandedBoundsForCollapse(mainWindow, bounds), display.workArea, settings, {
+  const plan = floatingBubbleCollapsePlan(intendedWindowBounds(expandedBoundsForCollapse(mainWindow, bounds)), display.workArea, settings, {
     collapsed: floatingBubbleState.collapsed,
     suppressNextCollapse: floatingBubbleState.suppressNextCollapse,
     collapsedArea,
@@ -1651,7 +1727,7 @@ function finishWindowsBubbleDrag(win, initialSize) {
   const target = moveFloatingBubbleBounds({ ...dropped, ...size }, area, {}, collapsedMargin());
   if (resized) applyCollapsedFloatingBubbleLimits(target);
   if (resized || target.x !== dropped.x || target.y !== dropped.y) win.setBounds(target, false);
-  const next = win.getBounds();
+  const next = floatingBubbleLayoutBounds(win.getBounds(), size, floatingBubbleState.collapsedBounds);
   updateBubblePosition(next, area);
   persistWindowBounds(next, 'floatingBubbleBounds');
   syncTaskbarZOrder();
@@ -1672,35 +1748,53 @@ function persistBoundsSoon() {
     const prev = settings.windowBounds || {};
     if (settings?.trayMode) {
       // Popover x/y is anchored to the tray icon each open; only the size carries over.
-      if (prev.width === next.width && prev.height === next.height) return;
-      settings.windowBounds = { ...prev, width: next.width, height: next.height };
+      const { width, height } = intendedWindowBounds(next);
+      if (prev.width === width && prev.height === height) return;
+      settings.windowBounds = { ...prev, width, height };
     } else if (floatingBubbleState.collapsed && floatingBubbleState.expandedBounds) {
-      const display = displayForBounds(next);
-      if (display) updateBubblePosition(next, collapsedAreaForDisplay(display));
-      return persistWindowBounds(next, 'floatingBubbleBounds');
+      const bubbleBounds = floatingBubbleLayoutBounds(next, floatingBubbleState.contentSize, floatingBubbleState.collapsedBounds);
+      const display = displayForBounds(bubbleBounds);
+      if (display) updateBubblePosition(bubbleBounds, collapsedAreaForDisplay(display));
+      return persistWindowBounds(bubbleBounds, 'floatingBubbleBounds');
     } else {
       if (!canPositionWindow()) {
         next.x = prev.x;
         next.y = prev.y;
       }
-      if (prev.x === next.x && prev.y === next.y && prev.width === next.width && prev.height === next.height) return;
-      settings.windowBounds = next;
+      persistWindowBounds(intendedWindowBounds(next));
+      return;
     }
     saveSettings();
   }, 400);
 }
 
-function applyZoomFactor(target = mainWindow) {
+// The live size decides only when the user changed it, which also keeps a resize
+// whose debounced save is still pending.
+function intendedWindowBounds(bounds) {
+  return bounds && keepIntendedSize(bounds, restoredBounds(settings.windowBounds) || DEFAULT_WINDOW);
+}
+
+function applyZoomFactor(target = mainWindow, zoomFactor = settings.zoomFactor) {
   if (!target || target.isDestroyed()) return;
-  target.webContents.setZoomFactor(clampZoom(settings.zoomFactor));
+  target.webContents.setZoomFactor(clampZoom(zoomFactor));
 }
 
 function setZoomFactor(value) {
   const next = clampZoom(value);
-  if (next === clampZoom(settings.zoomFactor)) return;
+  if (next === clampZoom(settings.zoomFactor)) {
+    if (previewZoomFactor === null) return;
+    previewZoomFactor = null;
+    applyZoomFactor();
+    applyZoomFactor(dashboardWindow);
+    pushSettingsToRenderer();
+    return;
+  }
   settings.zoomFactor = next;
+  previewZoomFactor = null;
   saveSettings();
   applyZoomFactor();
+  applyZoomFactor(dashboardWindow);
+  pushSettingsToRenderer();
   if (notchController?.isRunning()) {
     const stats = edgeDockStats();
     const projectedAt = Date.now();
@@ -1778,7 +1872,7 @@ function loadCredentialSettings(saved) {
     // every startup until no credential keys remain in settings.json.
     if (hasCredentialSettings(saved)) {
       try {
-        writePrivateJsonAtomic(settingsPath, stripCredentialSettings(saved));
+        writeSettingsJsonAtomic(settingsPath, stripCredentialSettings(saved));
       } catch (error) {
         reportCredentialStorageError('could not remove migrated credentials from settings.json', error);
       }
@@ -1790,17 +1884,32 @@ function loadCredentialSettings(saved) {
   }
 }
 
+let onboardingReadContext = { settingsFileExisted: false, savedSettings: null, preExistingArtifacts: [] };
+
 function readSettings() {
   settingsPath = path.join(app.getPath('userData'), 'settings.json');
   const settingsFileExisted = fs.existsSync(settingsPath);
   try {
     const defaults = defaultSettings();
     let saved = {};
+    let parsedSaved = null;
     try {
-      saved = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
-      if (!saved || typeof saved !== 'object' || Array.isArray(saved)) saved = {};
+      const rawSaved = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+      if (rawSaved && typeof rawSaved === 'object' && !Array.isArray(rawSaved)) {
+        saved = rawSaved;
+        parsedSaved = { ...rawSaved };
+      }
     } catch (error) {
       if (error.code !== 'ENOENT') console.warn(`[settings] Could not load settings.json: ${error.message}`);
+    }
+    if (typeof onboardingReadContext !== 'undefined') {
+      const preExistingArtifacts = typeof detectExistingUserArtifacts === 'function'
+        ? detectExistingUserArtifacts({
+          userDataDir: app.getPath('userData'),
+          sharedDataDir: typeof sharedDataDir === 'function' ? sharedDataDir() : undefined
+        })
+        : [];
+      onboardingReadContext = { settingsFileExisted, savedSettings: parsedSaved, preExistingArtifacts };
     }
     if (process.platform !== 'win32') {
       try {
@@ -1885,6 +1994,7 @@ function readSettings() {
       merged.wslScanEnabled = parseBoolean(saved.wslScanEnabled, false);
     }
     merged.codexDotsEnabled = parseBoolean(merged.codexDotsEnabled, false);
+    merged.codexCloudEnabled = parseBoolean(merged.codexCloudEnabled, false);
     merged.codexDotsVisible = parseBoolean(merged.codexDotsVisible, true);
     Object.assign(merged, normalizeCollectionPreferences(merged));
     merged.syncUploadIntervalMs = normalizeSyncUploadIntervalMs(merged.syncUploadIntervalMs);
@@ -1914,6 +2024,11 @@ function readSettings() {
     merged.cursorDisabledAccountIds = normalizeCursorDisabledAccountIds(merged.cursorDisabledAccountIds);
     merged.cursorManualAccountIds = normalizeCursorAccountIds(merged.cursorManualAccountIds);
     merged.hubHostPort = normalizeHubPort(merged.hubHostPort);
+    try {
+      merged.hubHostHttpsUrl = normalizeHubHostHttpsUrl(merged.hubHostHttpsUrl);
+    } catch (_) {
+      // Leave an invalid saved address present so Host startup fails closed.
+    }
     merged.hubHostSecret = typeof merged.hubHostSecret === 'string' ? merged.hubHostSecret : '';
     delete merged.workbuddyEndpoint;
     merged.archivedClientUsage = normalizeArchivedClientUsage(merged.archivedClientUsage);
@@ -1935,6 +2050,11 @@ function readSettings() {
     }
     migrateLegacyMimoCredentialFiles(merged.mimoManagedAccounts);
     Object.assign(merged, readWindowPreferences(merged, saved));
+    merged.onboardingCompleted = parseBoolean(merged.onboardingCompleted, false);
+    merged.onboardingVersion = Math.max(0, Math.round(Number(merged.onboardingVersion) || 0));
+    merged.recapSeenYear = normalizeRecapYear(merged.recapSeenYear);
+    merged.recapLaterYear = normalizeRecapYear(merged.recapLaterYear);
+    if (!['later', 'seen'].includes(merged.leaderboardInvite)) merged.leaderboardInvite = '';
     delete merged.edgeDrawerEnabled;
     return merged;
   }
@@ -2248,7 +2368,7 @@ function syncDashboardWindowsBackdrop(win, source = settings) {
   syncWindowsBackdrop(win, { enabled: nativeBlurEnabled(effective), mode: effective.windowsBackdrop });
 }
 
-function nativeMaterialOptions(source = settings, dashboard = false) {
+function nativeMaterialOptions(source = (typeof settingsWithOnboardingPreview === 'function' ? settingsWithOnboardingPreview() : settings), dashboard = false) {
   if (dashboard) source = dashboardMaterialSettings(source);
   const colorScheme = nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
   const palette = themePalette(source, themePaletteKey(source, colorScheme));
@@ -2267,7 +2387,7 @@ function nativeMaterialOptions(source = settings, dashboard = false) {
   };
 }
 
-function applyNativeMaterial(source = settings) {
+function applyNativeMaterial(source = (typeof settingsWithOnboardingPreview === 'function' ? settingsWithOnboardingPreview() : settings)) {
   syncNativeMaterialVisibility(mainWindow, nativeMaterialOptions(source));
   syncNativeMaterialVisibility(dashboardWindow, nativeMaterialOptions(source, true));
   const windowsMaterial = { enabled: nativeBlurEnabled(source), mode: source.windowsBackdrop };
@@ -2316,6 +2436,8 @@ let sseRetryTimer = null;
 let streamConnected = false;
 let streamFailure = null;
 let lastCollectedDevice = null;
+/** @type {ReturnType<typeof connectLeaderboard> | null} */
+let leaderboard = null;
 // Before the first scan, the cold-start seed already carries the replayed archive.
 const localArchivedSessionCount = createLocalArchivedSessionCounter(() => lastCollectedDevice || anchorSeedDevice);
 let latestHubStats = null;
@@ -2329,7 +2451,74 @@ let hubModeGeneration = 0;
 let tray = null;
 let latestStats = null;
 let latestStatsSource = null;
+let onboardingController = null;
+let onboardingPreviewOverrides = null;
+let onboardingLiveDiscovery = null;
+let cachedOnboardingWslInstalled = null;
+let suppressInitialMainWindowReveal = false;
+let onboardingDeferredInitialReveal = false;
 let limitsHistoryStore = null;
+
+function settingsWithOnboardingPreview(base = settings) {
+  return onboardingPreviewOverrides ? { ...base, ...onboardingPreviewOverrides } : base;
+}
+
+function getOnboardingWslInstalled() {
+  if (process.platform !== 'win32') return false;
+  if (cachedOnboardingWslInstalled === null) {
+    cachedOnboardingWslInstalled = isWslInstalled();
+  }
+  return cachedOnboardingWslInstalled;
+}
+
+function normalizeOnboardingStatsRecord(record) {
+  if (!record || typeof record !== 'object') return null;
+  if (record.periods && typeof record.periods === 'object') return record;
+  if (record.today || record.month || record.allTime || record.limits) {
+    return {
+      periods: {
+        today: record.today,
+        month: record.month,
+        allTime: record.allTime
+      },
+      limits: record.limits,
+      nativeRangesPending: record.nativeRangesPending
+    };
+  }
+  return record;
+}
+
+function selectLocalOnboardingStats(stats) {
+  if (lastCollectedDevice) return normalizeOnboardingStatsRecord(lastCollectedDevice);
+  if (localStats) return normalizeOnboardingStatsRecord(localStats);
+  if (!stats || typeof stats !== 'object') return null;
+  if (Array.isArray(stats.devices) && stats.devices.length > 1) {
+    const localId = settings?.deviceId;
+    const matched = localId ? stats.devices.find((entry) => entry?.deviceId === localId) : null;
+    return normalizeOnboardingStatsRecord(matched);
+  }
+  return normalizeOnboardingStatsRecord(stats);
+}
+
+function classifyOnboardingScanPhase(stats, reason) {
+  const reasonText = String(reason || '');
+  if (stats?.nativeRangesPending === true && !lastCollectedDevice) return 'scanning';
+  if (reasonText === 'anchor' || reasonText.startsWith('cold')) return 'partial';
+  if (reasonText === 'read' && !lastCollectedDevice) return 'scanning';
+  return 'complete';
+}
+
+function pushOnboardingDiscovery(stats, reason) {
+  if (!onboardingController?.isOpen()) return;
+  const localInput = selectLocalOnboardingStats(stats);
+  const scanPhase = classifyOnboardingScanPhase(localInput || stats, reason);
+  onboardingLiveDiscovery = extractDiscoveredTools(localInput, {
+    scanPhase,
+    wslActive: process.platform === 'win32' && settings?.wslScanEnabled === true,
+    wslInstalled: getOnboardingWslInstalled()
+  });
+  onboardingController.pushScanProgress(onboardingLiveDiscovery);
+}
 let limitsHistoryController = null;
 
 function getLimitsHistoryStore() {
@@ -2376,7 +2565,7 @@ async function limitsHistoryPayload(key, { dock = false } = {}) {
     && !(provider.provider === 'codex' && settings?.showCodexAdditionalLimits === false && entry.window.additional === true));
   if (!history.windows.length) return null;
   const slots = accountSlotService?.list(provider.provider).accounts || [];
-  const [presented] = applyAccountOrder([provider], { [provider.provider]: slots }, settings?.deviceId, settings?.limitAccountPresentation);
+  const [presented] = applyAccountOrder([provider], { [provider.provider]: slots }, settings?.deviceId, settings?.limitAccountPresentation, settings?.maskLimitAccountEmails === true);
   const email = provider.accountEmail || '';
   const account = settings?.maskLimitAccountEmails === true
     ? historyMaskEmail(email) : email;
@@ -2791,7 +2980,8 @@ function getHubInfo() {
     listening: Boolean(embeddedHub),
     listeningPort: embeddedHub ? embeddedHub.port : null,
     error: embeddedHubError,
-    lanAddresses: lanIpv4Addresses(),
+    httpsUrl: embeddedHub?.httpsUrl || '',
+    lanAddresses: settings?.hubHostHttpsUrl || embeddedHub?.httpsUrl ? [] : lanIpv4Addresses(),
     icloud: icloudRuntimeHandle?.getStatus?.() || {
       state: process.platform === 'darwin' ? 'waiting' : 'unavailable',
       availability: process.platform === 'darwin' ? 'unknown' : 'unavailable',
@@ -2811,6 +3001,9 @@ async function getHubBuildStatus() {
 }
 
 function createEmbeddedHost(onFailure) {
+  // Refuse a malformed saved address rather than falling back to a LAN HTTP listener.
+  const httpsUrl = normalizeHubHostHttpsUrl(settings.hubHostHttpsUrl);
+  const host = httpsUrl ? '127.0.0.1' : '0.0.0.0';
   const port = normalizeHubPort(settings.hubHostPort);
   if (!settings.hubHostSecret) {
     const previous = settings;
@@ -2831,13 +3024,13 @@ function createEmbeddedHost(onFailure) {
   const hub = createHub({
     port,
     deployment: 'app',
-    host: '0.0.0.0',
+    host,
     secret,
     syncSessionTitles: settings.hubSyncSessionTitles === true,
     dataFile: hubDataFile(),
     onFailure
   });
-  return { hub, port, secret };
+  return { hub, host, port, secret, httpsUrl };
 }
 
 async function stopEmbeddedHub() {
@@ -3008,7 +3201,7 @@ function getAccountPresentationSync() {
       try { return getSyncContentCredentials().resolvePresentationIdentity(context); } catch (_) { return ''; }
     },
     getCacheIdentity: () => settings.limitAccountPresentationCacheIdentity || '',
-    loadJournal: () => (Array.isArray(settings.limitAccountPresentationPending) ? settings.limitAccountPresentationPending : []),
+    loadJournal: () => (settings.limitAccountPresentationPending === undefined ? [] : settings.limitAccountPresentationPending),
     saveJournal: (journal) => {
       settings = { ...settings, limitAccountPresentationPending: journal };
       saveSettings({ throwOnError: true });
@@ -3063,7 +3256,7 @@ function getSyncContentRuntime() {
       try {
         // Sync policy changes never alter credentials. Persist OFF independently
         // so a failed private journal write cannot block the preference journal.
-        writePrivateJsonAtomic(settingsPath, stripCredentialSettings(settings));
+        writeSettingsJsonAtomic(settingsPath, stripCredentialSettings(settings));
         persistedSettingsSnapshot = cloneSettingsSnapshot(settings);
       } catch (error) { settings = previous; throw error; }
     },
@@ -3137,6 +3330,7 @@ function activateDeviceRuntime(runtime, usageOptions) {
   usageRuntimeReconciler.setActiveKey(usageConfigFingerprint(usageOptions));
   drainPendingLimitInvalidations(runtime);
   drainPendingUsageClientRefreshes(runtime);
+  leaderboard?.historyChanged();
 }
 
 async function stopIcloudRuntime() {
@@ -3329,6 +3523,7 @@ function startSyncCollector() {
         syncUploadIntervalMs: syncUploadIntervalMs()
       };
       lastCollectedDevice = localDisplayRecord(visibleSummary);
+      leaderboard?.historyChanged();
       requestSyncDisplayStats({
         reason: 'local',
         at: new Date().toISOString(),
@@ -3395,6 +3590,7 @@ function startHostCollector() {
     enqueue(summary, revision, deferUpload) {
       seedInitialLimitProviders(summary);
       lastCollectedDevice = localDisplayRecord(summary);
+      leaderboard?.historyChanged();
       if (!embeddedHub) return;
       return uploads.enqueue(summary, revision, deferUpload);
     },
@@ -3542,6 +3738,20 @@ function historyResolverOptions() {
   };
 }
 
+function leaderboardHistoryOptions() {
+  const options = historyResolverOptions();
+  // Display and archive consumers retain the previous collector's record across restarts.
+  if (!deviceRuntimeHandle?.hasCurrentUsage()) return { ...options, localDevice: null };
+  if (deviceRuntimeHandle.hasCurrentHistory()) return options;
+  // A successful empty scan may qualify this computer, never the previous collector's days.
+  if (!options.localDevice || options.localDevice !== lastCollectedDevice) return { ...options, localDevice: null };
+  return {
+    ...options,
+    localDevice: { ...options.localDevice, history: undefined },
+    historyScan: latestUsageHost?.getDiagnostics()
+  };
+}
+
 function getCompleteHistory() {
   return resolveCompleteHistory(historyResolverOptions());
 }
@@ -3604,7 +3814,10 @@ function captureMacWidgetWork({ stats, owner }) {
   const resolverConfig = Object.freeze({ ...historyResolverOptions() });
   const sourceKey = macWidgetHistorySourceKey(resolverConfig);
   return {
-    stats,
+    // The snapshot has no settings of its own, so the user's renames go with the rows.
+    stats: stats?.limits?.providers
+      ? { ...stats, limits: { ...stats.limits, providers: withAccountDisplayNames(stats.limits.providers, settings) } }
+      : stats,
     owner: Object.freeze({
       epoch: owner.epoch,
       sourceKey
@@ -3788,6 +4001,7 @@ function sendPush(payload, options = {}) {
     });
     scheduleMacWidgetSnapshot(visibleStats, options.widgetProducerOwner);
     pluginRuntime?.publishStats(visibleStats, latestStats);
+    if (!options.cachedHubStats) leaderboard?.usageChanged();
     updateEdgeDockCells(visibleStats, { accounting: true });
     syncCodexPresentationActiveAccount();
     updateTrayDisplay();
@@ -3817,6 +4031,9 @@ function sendPush(payload, options = {}) {
       try { dashboardWindow.webContents.send('dashboard:historyChanged'); } catch (_) {}
     }
     maybeAdoptSharedSubscriptionRevision(payload.data.stats);
+    if (typeof pushOnboardingDiscovery === 'function') {
+      pushOnboardingDiscovery(payload.data.stats, payload.data.reason);
+    }
   }
 }
 
@@ -3920,7 +4137,7 @@ function desktopQuotaStats(stats) {
     .filter(entry => entry.accountSlots)
     .map(entry => [entry.id, accountSlotService?.list(entry.id).accounts || []]));
   return { ...projected, limits: { ...projected.limits,
-    providers: applyAccountOrder(projected.limits.providers || [], slotLists, settings.deviceId, settings.limitAccountPresentation) } };
+    providers: applyAccountOrder(projected.limits.providers || [], slotLists, settings.deviceId, settings.limitAccountPresentation, settings.maskLimitAccountEmails === true) } };
 }
 
 function syncPluginQuotaSurfaceDemand() {
@@ -4285,13 +4502,39 @@ function showPopover(clickPoint = null, summon = false) {
     mainWindowPopoverReveal.summon ||= summon;
     return;
   }
+  if (syncWindowsTrayHost({ requested: true, clickPoint, summon })) return;
+  revealPopover(clickPoint, summon);
+}
+
+function syncWindowsTrayHost({ requested = false, clickPoint = null, summon = false } = {}) {
+  if (process.platform !== 'win32' || !mainWindow || mainWindow.isDestroyed() || mainWindowPopoverReveal) return false;
+  const trayMode = Boolean(settings?.trayMode);
+  if (Boolean(mainWindowChrome.windowsTrayPopover) === trayMode) return false;
+  const pending = { requested, clickPoint, summon };
+  mainWindowPopoverReveal = pending;
+  // A bubble expansion already queued for tray mode builds the right host.
+  const replacement = mainWindowChrome.collapsedFloatingBubble ? mainWindowReplacementTask : replaceMainWindow();
+  void replacement.then(() => {
+    if (mainWindowPopoverReveal !== pending) return;
+    mainWindowPopoverReveal = null;
+    if (quitRequested || screenUiSuspended || !mainWindow || mainWindow.isDestroyed()) return;
+    if (Boolean(settings?.trayMode) !== trayMode && syncWindowsTrayHost(pending)) return;
+    if (!settings?.trayMode) {
+      if (pending.requested && (!mainWindow.isVisible() || !mainWindow.isFocused())) focusMainWindowHost();
+    } else if (pending.requested) revealPopover(pending.clickPoint, pending.summon);
+    else scheduleMainWindowHibernate(mainWindow);
+  });
+  return true;
+}
+
+function revealPopover(clickPoint, summon) {
   cancelMainWindowHibernate();
   recentPopoverBlur = null;
   applyMacActivationPolicy();
   applyMacSpaceBehavior(true);
   applyWindowSettings();
-  const current = mainWindow.getBounds();
-  const target = popoverBounds(tray, current.width, current.height, { clickPoint });
+  const size = intendedWindowBounds(mainWindow.getBounds());
+  const target = popoverBounds(tray, size.width, size.height, { clickPoint });
   mainWindow.setBounds(target);
   suppressNextBlurHide = true;
   const showSyncAt = Date.now();
@@ -4306,6 +4549,11 @@ function showPopover(clickPoint = null, summon = false) {
 
 function hidePopover() {
   recentPopoverBlur = null;
+  if (process.platform === 'win32' && mainWindowPopoverReveal) {
+    mainWindowPopoverReveal.requested = false;
+    mainWindowPopoverReveal.clickPoint = null;
+    mainWindowPopoverReveal.summon = false;
+  }
   const win = mainWindow;
   if (!win || win.isDestroyed() || !win.isVisible()) return;
   pluginWindowActions.hide(win);
@@ -4314,6 +4562,10 @@ function hidePopover() {
 }
 
 function togglePopover(clickPoint = null, wasVisibleAtMouseDown = null, blurMatchedAtMouseDown = false, summon = false) {
+  if (process.platform === 'win32' && mainWindowPopoverReveal?.requested) {
+    // The host is still hidden, but the previous toggle already queued an open.
+    return hidePopover();
+  }
   const liveWindow = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
   const action = popoverToggleAction({
     visible: liveWindow?.isVisible(),
@@ -4328,6 +4580,10 @@ function togglePopover(clickPoint = null, wasVisibleAtMouseDown = null, blurMatc
 
 function focusExistingWindow() {
   if (quitRequested || screenUiSuspended) return;
+  if (typeof onboardingController !== 'undefined' && onboardingController?.isOpen()) {
+    onboardingController.open();
+    return;
+  }
   applyMacActivationPolicy({ mainWindowVisible: true });
   if (settings?.trayMode && (!mainWindow || mainWindow.isDestroyed() || mainWindowPopoverReveal)) {
     showPopover();
@@ -4337,7 +4593,15 @@ function focusExistingWindow() {
     createWindow();
     return;
   }
-  if (mainWindowPopoverReveal) return;
+  if (mainWindowPopoverReveal) {
+    if (process.platform === 'win32') mainWindowPopoverReveal.requested = true;
+    return;
+  }
+  if (!settings?.trayMode && syncWindowsTrayHost({ requested: true })) return;
+  focusMainWindowHost();
+}
+
+function focusMainWindowHost() {
   if (mainWindow.isMinimized()) mainWindow.restore();
   if (settings?.trayMode) showPopover();
   else {
@@ -4384,7 +4648,8 @@ function assertPluginSkinRequest(event, patch) {
 function settingsForRenderer() {
   const locale = trayMenuLocale();
   const claude = claudeAccountService();
-  return projectRendererSettings(settings, {
+  const effectiveSettings = typeof settingsWithOnboardingPreview === 'function' ? settingsWithOnboardingPreview() : settings;
+  return projectRendererSettings(effectiveSettings, {
     windowsAppliedBackdrop: windowsAppliedBackdrop(mainWindow),
     windowsBackdropFallback: windowsBackdropFallback(mainWindow),
     syncContentStatus: getSyncContentRuntime().status(),
@@ -4484,10 +4749,30 @@ async function pushSystemUiThemeAfterChange() {
   });
 }
 
+let systemMonitor = null;
+function syncSystemBinding() {
+  if (settings.systemMonitorEnabled !== true) {
+    if (!systemMonitor) return;
+    if (dashboardWindow?.pendingSystemMetric) dashboardWindow.pendingSystemMetric = null;
+    systemMonitor.close();
+    systemMonitor = null;
+    return;
+  }
+  if (systemMonitor) return systemMonitor.syncBinding();
+  systemMonitor = require('./systemMonitor/register.mts').registerSystemMonitor({
+    settings: () => settings, save: () => saveSettings(), hub: () => effectiveHubConfig(),
+    device: () => settings.deviceId || defaultDeviceId(), transport: fetchFromHub
+  }, require('electron'));
+}
+
 function pushSettingsToRenderer() {
+  syncSystemBinding();
   const payload = settingsForRenderer();
   limitsHistoryController?.refresh();
   syncDockSurfaces(payload);
+  // History has its own payload, so repainting the Dock does not update the
+  // cached history windows when their display settings change.
+  edgeDockController?.notifyHistoryChanged();
   if (mainWindow && !mainWindow.isDestroyed()) {
     try { mainWindow.webContents.send('settings:push', payload); } catch (_) {}
   }
@@ -4505,7 +4790,8 @@ let notchController = null;
 let dockAppearancePreview = null;
 
 function dockAppearanceSettings() {
-  return dockAppearancePreview ? { ...settings, ...dockAppearancePreview } : settings;
+  const base = typeof settingsWithOnboardingPreview === 'function' ? settingsWithOnboardingPreview() : settings;
+  return dockAppearancePreview ? { ...base, ...dockAppearancePreview } : base;
 }
 
 function previewDockAppearance(patch) {
@@ -4582,7 +4868,7 @@ function ensureNotchController() {
     preloadPath: path.join(__dirname, 'notch', 'preload.js'),
     getSettings: () => dockAppearanceSettings(),
     onCapabilitiesChanged: (value) => sendMainWindowEvent('topNotch:capabilities', value, () => notchController?.getCapabilities() === value),
-    nativeGlass: () => nativeBlurEnabled(),
+    nativeGlass: () => nativeBlurEnabled(dockAppearanceSettings()),
     getSystemColorScheme: () => nativeTheme.shouldUseDarkColors ? 'dark' : 'light',
     liquidGlass: () => {
       const options = nativeMaterialOptions();
@@ -4630,7 +4916,8 @@ function ensureNotchController() {
 }
 
 function canUseNotch() {
-  return process.platform === 'darwin' && settings?.notchEnabled === true;
+  const effectiveSettings = typeof settingsWithOnboardingPreview === 'function' ? settingsWithOnboardingPreview() : settings;
+  return process.platform === 'darwin' && effectiveSettings?.notchEnabled === true;
 }
 
 function syncNotch(rendererSettings, projection) {
@@ -5026,6 +5313,7 @@ function createDockProjection(visibleStats) {
     // dock window is handed cells and nothing else, so both ride the cell.
     syncActive: syncProvenanceActive(),
     items: settings?.edgeDockItems,
+    systemMonitorEnabled: settings?.systemMonitorEnabled === true,
     showCodexAdditionalLimits: settings?.showCodexAdditionalLimits,
     limitProviderHiddenItems: settings?.limitProviderHiddenItems,
     codexManagedAccounts: codexAccountsForRenderer(),
@@ -5094,8 +5382,8 @@ function ensureEdgeDockController() {
     platform: process.platform,
     rendererDir: path.join(__dirname, 'renderer'),
     preloadPath: path.join(__dirname, 'edgeDock', 'preload.js'),
-    getSettings: () => settings,
-    nativeGlass: () => nativeBlurEnabled(),
+    getSettings: () => (typeof settingsWithOnboardingPreview === 'function' ? settingsWithOnboardingPreview() : settings),
+    nativeGlass: () => nativeBlurEnabled(typeof settingsWithOnboardingPreview === 'function' ? settingsWithOnboardingPreview() : settings),
     getSystemColorScheme: () => nativeTheme.shouldUseDarkColors ? 'dark' : 'light',
     // The dock follows the widget's glass style unless it has its own; the
     // controller decides whether there is material at all. Reduce Transparency
@@ -5143,6 +5431,7 @@ function ensureEdgeDockController() {
     },
     // The same setting the widget's rate readout toggles, so both stay in step.
     onToggleRateMode: toggleDockRateMode,
+    onSystemMetric: showSystemMetric,
     onPlacementChange: ({ side, offset, displayId, floatingX }, { allDisplays }) => {
       if (allDisplays) {
         settings.edgeDockDisplayPlacements[displayId] = { side, offset, floatingX };
@@ -5168,7 +5457,8 @@ function syncDockSurfaces(rendererSettings) {
   const visibleStats = stats ? electronPresentationStats(stats) : null;
   updateDesktopLiveRate(edgeDockHasCurrentManualStats() || latestStatsMatchCurrentSource() ? stats : null);
   const projectedAt = Date.now();
-  const dockEnabled = canUseEdgeDock(settings);
+  const effectiveSettings = typeof settingsWithOnboardingPreview === 'function' ? settingsWithOnboardingPreview() : settings;
+  const dockEnabled = canUseEdgeDock(effectiveSettings);
   const projection = visibleStats && (dockEnabled || canUseNotch()) ? createDockProjection(visibleStats) : null;
   const notch = syncNotch(rendererSettings, projection);
   let dockCells;
@@ -5248,6 +5538,11 @@ function handleWindowToggleShortcut() {
     else if (mainWindowHibernated) focusExistingWindow();
     return;
   }
+  if (process.platform === 'win32' && !settings?.trayMode && mainWindowPopoverReveal) {
+    if (mainWindowPopoverReveal.requested) hidePopover();
+    else focusExistingWindow();
+    return;
+  }
   const action = windowToggleShortcutAction({
     trayMode: Boolean(settings?.trayMode),
     floatingBubbleCollapsed: Boolean(floatingBubbleState.collapsed),
@@ -5261,9 +5556,18 @@ function handleWindowToggleShortcut() {
   if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) sendMainWindowEvent('window:summoned');
 }
 
-function handleTrayToggle(_tray, clickPoint = null, wasVisibleAtMouseDown = null, blurMatchedAtMouseDown = false, pointerActivation = false) {
+function handleTrayToggle(clickedTray, clickPoint = null, wasVisibleAtMouseDown = null, blurMatchedAtMouseDown = false, pointerActivation = false) {
   const action = trayToggleAction(settings);
-  if (action === 'togglePopover') return togglePopover(clickPoint, wasVisibleAtMouseDown, blurMatchedAtMouseDown, pointerActivation);
+  if (action === 'togglePopover') {
+    if (process.platform === 'win32') {
+      const matchedBlur = popoverBlurMatchesPress({ recentBlur: recentPopoverBlur, pressPoint: clickPoint, now: performance.now() });
+      if (matchedBlur || clickedTray?.isPointerOverIcon?.(clickPoint)) {
+        const visible = Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible());
+        return togglePopover(clickPoint, visible, matchedBlur, pointerActivation);
+      }
+    }
+    return togglePopover(clickPoint, wasVisibleAtMouseDown, blurMatchedAtMouseDown, pointerActivation);
+  }
   if (action === 'focusWindow') focusExistingWindow();
   // Explicit summons share one focus policy. OS app switching and accessibility
   // activation preserve their existing focus without requesting a reset.
@@ -5370,7 +5674,9 @@ function applySavedWindowSettings(change) {
     // Tray transitions set the entry before showing or hiding the window.
     // A collapsed bubble always keeps its own hidden entry.
     if (change.taskbarEntry && !change.trayModeChanged && !floatingBubbleState.collapsed) {
-      mainWindow.setSkipTaskbar?.(skipTaskbarForSettings(settings));
+      const skip = skipTaskbarForSettings(settings);
+      mainWindow.setSkipTaskbar?.(skip);
+      if (typeof applyLinuxSkipTaskbar === 'function') applyLinuxSkipTaskbar(mainWindow, skip);
     }
     if (change.taskbarKeeper) syncTaskbarZOrder();
   }
@@ -5429,6 +5735,26 @@ function openViewFromTray(viewId) {
   sendStatsPresentationToRenderer({ force: true });
   sendMainWindowEvent('view:open', normalized);
 }
+
+function openDashboardFromTray() {
+  if (screenUiSuspended) return;
+  createDashboardWindow();
+}
+
+const widgetInvites = createWidgetInvites({
+  getSettings: () => settings,
+  saveSettings: () => saveSettings(),
+  getTodayKey: () => fixedPeriodRangesApi.localDayKey(),
+  getHistory: () => getCompleteHistory(),
+  getHistorySource: () => `${hubModeGeneration}:${settings?.historyEnabled !== false}`,
+  openRecap: () => {
+    if (screenUiSuspended) return false;
+    createDashboardWindow({ playRecap: true });
+    return true;
+  },
+  canInviteLeaderboard: () => leaderboard?.canInvite() && !settings.hiddenViews.split(',').includes('leaderboard'),
+  onSettled: (kind) => sendMainWindowEvent('widgetInvite:settled', kind)
+});
 
 function enabledTrayCodexAccounts() {
   return sortCodexAccountsForDisplay(
@@ -5509,7 +5835,8 @@ function configureWindowToggleShortcut() {
 }
 
 function ensureTray() {
-  if (!shouldCreateTray(settings)) return false;
+  const effectiveSettings = typeof settingsWithOnboardingPreview === 'function' ? settingsWithOnboardingPreview() : settings;
+  if (!shouldCreateTray(effectiveSettings)) return false;
   if (tray && !tray.isDestroyed()) return;
   tray = createTray({
     onPluginMenu: (id, action) => { void pluginRuntime?.trayAction(id, action).catch(error => console.warn(`[plugins] Tray action: ${error.message}`)); },
@@ -5523,6 +5850,7 @@ function ensureTray() {
         appVersion: appVersion(),
         pluginMenu: pluginRuntime?.trayMenu() || [],
         locale: trayMenuLocale(),
+        recapYear: recapSeasonYear(fixedPeriodRangesApi.localDayKey()),
         refreshing: trayRefreshInFlight,
         trayContent: settings?.trayContent || 'tokens',
         trayMode: Boolean(settings?.trayMode),
@@ -5559,6 +5887,8 @@ function ensureTray() {
     },
     onCancelMouseDown: () => { recentPopoverBlur = null; },
     onOpenView: openViewFromTray,
+    onOpenDashboard: openDashboardFromTray,
+    onOpenRecap: () => { widgetInvites.recap.open(); },
     onRefresh: () => { void refreshFromTray(); },
     onSetTrayContent: setTrayContentFromMenu,
     onSetWindowPresentation: setWindowPresentationFromMenu,
@@ -5586,19 +5916,21 @@ function enterTrayMode() {
   applyMacActivationPolicy();
   if (mainWindow && !mainWindow.isDestroyed()) {
     if (typeof mainWindow.setSkipTaskbar === 'function') mainWindow.setSkipTaskbar(true);
+    if (typeof applyLinuxSkipTaskbar === 'function') applyLinuxSkipTaskbar(mainWindow, true);
     // settings.trayMode is already true here, so this unmaximize is ignored by
     // the native handler and settings.windowMaximized keeps describing the
     // window exitTrayMode() will hand back.
     suspendWindowMaximized(mainWindow);
     setWindowMaximizable(mainWindow, false);
     applyMacSpaceBehavior(true);
-    if (mainWindow.isVisible()) hidePopover();
+    if (mainWindow.isVisible() || (process.platform === 'win32' && mainWindowPopoverReveal)) hidePopover();
     else {
       pluginWindowActions.hide(mainWindow);
       // Hiding an already-hidden window emits no native hide event, so the
       // quiet-period timer the show/hide cycle would arm never starts here.
       scheduleMainWindowHibernate(mainWindow);
     }
+    syncWindowsTrayHost();
   }
 }
 
@@ -5609,7 +5941,9 @@ function exitTrayMode() {
     // Not an unconditional false: leaving tray-only mode with hideAppIcon still
     // on keeps the widget off the taskbar. applyWindowSettings() below would
     // correct it either way, but only after a visible flash of the entry.
-    if (typeof mainWindow.setSkipTaskbar === 'function') mainWindow.setSkipTaskbar(skipTaskbarForSettings(settings));
+    const skip = skipTaskbarForSettings(settings);
+    if (typeof mainWindow.setSkipTaskbar === 'function') mainWindow.setSkipTaskbar(skip);
+    if (typeof applyLinuxSkipTaskbar === 'function') applyLinuxSkipTaskbar(mainWindow, skip);
     setWindowMaximizable(mainWindow, true);
     applyMacSpaceBehavior(false);
     const restore = restoredBounds(settings?.windowBounds) || DEFAULT_WINDOW;
@@ -5619,7 +5953,9 @@ function exitTrayMode() {
       ...(typeof restore.x === 'number' ? { x: restore.x, y: restore.y } : {})
     });
     applyWindowSettings();
-    if (!mainWindowPopoverReveal) {
+    if (mainWindowPopoverReveal) {
+      if (process.platform === 'win32') mainWindowPopoverReveal.requested = true;
+    } else if (!syncWindowsTrayHost({ requested: true })) {
       mainWindow.show();
       restoreWindowMaximized(mainWindow, settings);
     }
@@ -5643,7 +5979,7 @@ const sourceLifecycle = createSourceLifecycle({
   createHost: createEmbeddedHost,
   publishHost(handle) {
     embeddedHub = handle;
-    console.log(`[hub] listening on 0.0.0.0:${handle.port}`);
+    console.log(`[hub] listening on ${handle.host}:${handle.port}`);
     sendHubPush({ type: 'listening', info: getHubInfo() });
     startHostStats();
     startHostCollector();
@@ -5682,6 +6018,8 @@ function startMode() {
   embeddedHubError = null;
   const source = settings.hubMode;
   sourceLifecycle.select(source === 'client' && !effectiveHubConfig().url ? 'local' : source);
+  // The old collector has stopped. A rename can skip both startup previews.
+  leaderboard?.historyChanged();
 }
 
 // Reconciled on every mode change, because switching into a hub adopts a
@@ -5743,7 +6081,12 @@ function applyUsageRuntimeForMode() {
     restartDeviceRuntimeForMode();
     return Boolean(deviceRuntimeHandle);
   }
-  return deviceRuntimeHandle.reconfigureUsage(usageConfigForMode()) === true;
+  try {
+    return deviceRuntimeHandle.reconfigureUsage(usageConfigForMode()) === true;
+  } finally {
+    // Even a rollback starts a fresh collector. Publish loading before its first record.
+    leaderboard?.historyChanged();
+  }
 }
 
 function reconfigureUsageRuntimeForMode() {
@@ -5763,6 +6106,7 @@ function stopAll() {
   disposePluginRuntime();
   sourceLifecycle.close();
   hubModeGeneration += 1;
+  antigravityCliAccountsOwner?.cancelLogin();
   cancelMainWindowHibernate();
   stopPersistBoundsTimer();
   persistDashboardWindowBounds(dashboardWindow);
@@ -5854,6 +6198,7 @@ const updateInstallQuit = createUpdateInstallQuitGuard({
 function performQuit() {
   if (quitInProgress) return;
   quitInProgress = true;
+  if (typeof recapVideoExporter !== 'undefined') recapVideoExporter?.cancelActive();
   try {
     stopAll();
   } catch (error) {
@@ -5865,6 +6210,8 @@ function performQuit() {
 function requestAppQuit() {
   if (quitRequested) return;
   quitRequested = true;
+  // Tray and signal exits use app.exit(), which skips before-quit.
+  widgetInvites.flushPending();
   performQuit();
 }
 
@@ -6429,6 +6776,9 @@ function startAppUpdateBackgroundChecks() {
   // A machine that slept overnight should not wait for the next hourly tick to
   // notice a release. Both still go through the cooldown.
   powerMonitor.on('resume', maybeRunBackgroundUpdateCheck);
+  // A sleeping Mac or PC may wake on another network. Never send an
+  // upload down a connection that predates the network change.
+  powerMonitor.on('resume', () => leaderboard?.disconnect());
   powerMonitor.on('unlock-screen', maybeRunBackgroundUpdateCheck);
 }
 
@@ -6569,7 +6919,7 @@ function isAllowedExternalUrl(value) {
   if (parsed.protocol !== 'https:') return false;
   const enterpriseHost = settings?.copilotEnterpriseHost || process.env.COPILOT_ENTERPRISE_HOST || process.env.GITHUB_ENTERPRISE_HOST || '';
   if (isAllowedVerificationUrl(value, enterpriseHost)) return true;
-  if (isAllowedCodexLoginUrl(value)) return true;
+  if (isAllowedCodexLoginUrl(value) || isAllowedAntigravityLoginUrl(value)) return true;
   if (parsed.hostname === 'github.com' && parsed.pathname.startsWith('/junhoyeo/tokscale')) return true;
   if (parsed.hostname === 'www.npmjs.com' && parsed.pathname.startsWith('/package/@tokscale/')) return true;
   if (parsed.hostname === 'github.com' && parsed.pathname.startsWith('/Javis603/token-monitor')) return true;
@@ -6601,7 +6951,7 @@ function loadWindowFile(target, options = {}) {
       options.onAppearanceReady();
       return;
     }
-    if (settings?.trayMode) return; // stay hidden until tray click
+    if (settings?.trayMode || options.suppressReveal) return; // stay hidden until tray click or onboarding completes
     if (restoreWindowMaximizedForReveal(target, settings, {
       restoreMaximized: options.restoreMaximized === true,
       inactive: options.inactive === true,
@@ -6624,7 +6974,7 @@ function loadWindowFile(target, options = {}) {
   // Startup needs the saved appearance, not stats or provider/network work.
   // Window replacements can still wait for real content to avoid empty flashes.
   ipcMain.on(readyChannel, onContentReady);
-  target.webContents.once('did-finish-load', () => applyZoomFactor(target));
+  target.webContents.once('did-finish-load', () => applyZoomFactor(target, previewZoomFactor ?? settings.zoomFactor));
   target.webContents.once('did-fail-load', (_event, code, description) => {
     console.log(`[window] renderer load failed: ${code} ${description}`);
     reveal();
@@ -6642,6 +6992,7 @@ function createWindow(boundsOverride, options = {}) {
   cancelMainWindowHibernate();
   ensureSettingsLoaded();
   const collapsedFloatingBubble = options.collapsedFloatingBubble === true;
+  const windowsTrayPopover = process.platform === 'win32' && Boolean(settings?.trayMode) && !collapsedFloatingBubble;
   const bounds = boundsOverride || restoredBounds(settings?.windowBounds) || DEFAULT_WINDOW;
   const collapsedSizeLimits = {
     minWidth: bounds.width,
@@ -6655,7 +7006,7 @@ function createWindow(boundsOverride, options = {}) {
     ...(typeof bounds.x === 'number' ? { x: bounds.x, y: bounds.y } : {}),
     ...(collapsedFloatingBubble ? collapsedSizeLimits : WINDOW_LIMITS),
     frame: false,
-    transparent: true,
+    transparent: !windowsTrayPopover,
     resizable: !collapsedFloatingBubble,
     show: false,
     // A tray-mode widget can stay closed for a whole session. Electron paints a
@@ -6685,13 +7036,16 @@ function createWindow(boundsOverride, options = {}) {
       beforeReveal: refreshWindowsBackdrop
     })
     : new BrowserWindow(windowOptions);
+  // Windows applies a size and a position in several rounded steps while creating
+  // the window, up to 8 DIP too large at 125%. Setting both at once does not.
+  if (process.platform === 'win32' && !collapsedFloatingBubble && typeof bounds.x === 'number') win.setBounds(bounds);
   mainWindow = win;
   mainWindowHibernated = false;
   const popoverReveal = options.popoverReveal;
-  mainWindowPopoverReveal = popoverReveal || null;
-  mainWindowChrome = { collapsedFloatingBubble };
+  if (!options.previousWindow) mainWindowPopoverReveal = popoverReveal || null;
+  mainWindowChrome = { collapsedFloatingBubble, windowsTrayPopover };
   applyMacSpaceBehavior();
-  applyWindowsChrome(win, { round: true });
+  applyWindowsChrome(win, { round: true, disableTransitions: windowsTrayPopover });
   suppressLinuxSystemContextMenu(win);
   win.on('maximize', () => {
     if (!shouldTrackWindowMaximized(settings, floatingBubbleState)) {
@@ -6702,11 +7056,11 @@ function createWindow(boundsOverride, options = {}) {
       return;
     }
     stopPersistBoundsTimer();
-    persistWindowState(settings, saveSettings, normalWindowBounds(win), true);
+    persistWindowState(settings, saveSettings, intendedWindowBounds(normalWindowBounds(win)), true);
   });
   win.on('unmaximize', () => {
     if (!shouldTrackWindowMaximized(settings, floatingBubbleState)) return;
-    persistWindowState(settings, saveSettings, normalWindowBounds(win), false);
+    persistWindowState(settings, saveSettings, intendedWindowBounds(normalWindowBounds(win)), false);
     persistBoundsSoon();
   });
   if (!options.previousWindow) win.webContents.setWindowOpenHandler(({ url }) => {
@@ -6730,13 +7084,13 @@ function createWindow(boundsOverride, options = {}) {
     nudgeTaskbarZOrder();
     if (!suppressNextBlurHide) sendMainWindowEvent('window:summonCancelled');
     if (settings?.trayMode && !suppressNextBlurHide && !quitRequested) {
-      const wasVisible = win.isVisible();
-      const point = wasVisible && process.platform === 'darwin' ? screen.getCursorScreenPoint() : null;
-      if (wasVisible) {
+      if (win.isVisible()) {
+        // A tray press can move focus away before Electron delivers the click.
+        // Sample the icon before hiding, in case the shell's overflow closes.
+        const point = tray?.isPointerOverIcon ? screen.getCursorScreenPoint() : null;
+        const trayBlur = point && tray.isPointerOverIcon(point) ? { at: performance.now(), point } : null;
         hidePopover();
-        // Cocoa can send this blur before Tray.mouse-down for the same click.
-        // Retain its cursor point for that later tray press.
-        if (point && tray?.isPointerOverIcon?.(point)) recentPopoverBlur = { at: performance.now(), point };
+        recentPopoverBlur = trayBlur;
       }
     }
     else if (!quitRequested) scheduleFloatingBubbleAutoCollapse();
@@ -6764,11 +7118,10 @@ function createWindow(boundsOverride, options = {}) {
     }
   });
   if (!options.previousWindow) win.webContents.on('before-input-event', handleZoomShortcut);
-  // The dock's own windows would otherwise keep the process alive after the
-  // last real window closes, which window-all-closed relies on for quitting.
+  // Auxiliary windows would otherwise keep the process alive after the last
+  // real window closes, which window-all-closed relies on for quitting.
   win.on('closed', () => {
-    if (quitRequested || mainWindowHibernated || process.platform === 'darwin') return;
-    if (BaseWindow.getAllWindows().every((other) => (edgeDockController?.owns(other) || notchController?.owns(other)))) app.quit();
+    quitIfOnlyAuxiliaryWindowsRemain();
   });
   win.on('show', () => syncPluginWindowVisibility(win));
   win.on('hide', () => syncPluginWindowVisibility(win));
@@ -6780,10 +7133,11 @@ function createWindow(boundsOverride, options = {}) {
   }
   const widgetContents = win.webContents;
   if (!options.previousWindow) widgetContents.on('did-finish-load', () => {
-    // A window rebuilt after hibernation can share a renderer with the dock or
-    // notch, which leaves an opaque canvas over the native material (as with
-    // the Dashboard). Restore transparency on every completed load.
-    if (process.platform === 'darwin') win.setBackgroundColor('#00000000');
+    // A window rebuilt after hibernation can share a renderer with another
+    // surviving surface (dock, notch, or a cached quota-history card), which
+    // leaves an opaque canvas over the transparent window or native material.
+    // Restore transparency on every completed load.
+    if (process.platform === 'darwin' || process.platform === 'linux') win.setBackgroundColor('#00000000');
     if (widgetContents === mainWindow?.webContents) {
       lastRendererStatsFingerprint = null;
       if (settings?.showLiveTokenRate === true) sendDesktopLiveRateToWidget();
@@ -6803,13 +7157,16 @@ function createWindow(boundsOverride, options = {}) {
   loadWindowFile(win, {
     waitForContent: options.waitForContent === true,
     inactive: options.inactive === true,
+    suppressReveal: options.suppressReveal === true || (typeof suppressInitialMainWindowReveal !== 'undefined' && suppressInitialMainWindowReveal && !options.previousWindow),
     collapsedFloatingBubble,
     restoreMaximized: !collapsedFloatingBubble,
     onAppearanceReady: popoverReveal ? () => {
       if (win !== mainWindow || win.isDestroyed() || quitRequested) return;
       mainWindowPopoverReveal = null;
-      if (!settings?.trayMode) focusExistingWindow();
-      else if (popoverReveal.requested) showPopover(popoverReveal.clickPoint, popoverReveal.summon);
+      if (!settings?.trayMode) {
+        if (process.platform !== 'win32' || popoverReveal.requested) focusExistingWindow();
+        else syncWindowsTrayHost();
+      } else if (popoverReveal.requested) showPopover(popoverReveal.clickPoint, popoverReveal.summon);
     } : undefined,
     query: {
       ...floatingBubbleInitialRendererQuery(floatingBubbleState, {
@@ -6828,10 +7185,10 @@ function createWindow(boundsOverride, options = {}) {
   if (settings?.trayMode) scheduleMainWindowHibernate(win);
 }
 
-function handleZoomShortcut(event, input) {
+function handleZoomShortcut(event, input, sourceWindow = mainWindow) {
   if (input.type !== 'keyDown') return;
   const key = input.key;
-  if (key === 'Escape' && mainWindow && !mainWindow.isDestroyed()
+  if (key === 'Escape' && sourceWindow === mainWindow && mainWindow && !mainWindow.isDestroyed()
     && !input.control && !input.meta && !input.alt && !input.shift && canUseFloatingBubble(settings)) {
     event.preventDefault();
     maybeCollapseFloatingBubble(mainWindow.getBounds());
@@ -6849,6 +7206,7 @@ function replaceMainWindow(bounds, options = {}) {
   mainWindowReplacementTask = mainWindowReplacementTask.then(async () => {
     if (epoch !== mainWindowReplacementEpoch || screenUiSuspended) return;
     const old = mainWindow;
+    if (!old || old.isDestroyed()) return;
     if (process.platform === 'win32') {
       if (!mainWindowChrome.collapsedFloatingBubble) {
         await captureRetainedWindowState(old)
@@ -6868,7 +7226,7 @@ function replaceMainWindow(bounds, options = {}) {
     const wasFocused = old && !old.isDestroyed() ? old.isFocused() : false;
     // Build the new window first so total window count never drops to 0
     // (otherwise window-all-closed fires and quits the app on Windows).
-    createWindow(bounds, {
+    createWindow(bounds ?? intendedWindowBounds(old.getBounds()), {
       previousWindow: process.platform === 'win32' ? old : undefined,
       collapsedFloatingBubble: options.collapsedFloatingBubble === true,
       suppressInitialNumberAnimation: options.suppressInitialNumberAnimation === true,
@@ -6971,7 +7329,7 @@ function persistDashboardWindowBounds(win) {
     bounds.x = settings.dashboardWindowBounds?.x;
     bounds.y = settings.dashboardWindowBounds?.y;
   }
-  persistWindowBounds(bounds, 'dashboardWindowBounds');
+  persistWindowBounds(keepIntendedSize(bounds, restoredDashboardBounds()), 'dashboardWindowBounds');
 }
 
 function restoredDashboardBounds() {
@@ -6992,8 +7350,16 @@ function restoredDashboardBounds() {
   };
 }
 
-function createDashboardWindow() {
+function showSystemMetric(metric) {
+  if (!systemMonitor || screenUiSuspended || !['sysCpu','sysRam','sysGpu','sysDisk','sysNet','sysFleet'].includes(metric)) return;
+  const win = createDashboardWindow();
+  if (dashboardWindowReady) win.webContents.send('system:focus',metric);
+  else win.pendingSystemMetric = metric;
+}
+
+function createDashboardWindow({ playRecap = false } = {}) {
   if (dashboardWindow && !dashboardWindow.isDestroyed()) {
+    if (playRecap) sendWhenRendererReady(dashboardWindow.webContents, 'recap:play');
     // Focus/visibility already refresh history in place. Preserve the selected
     // view, and let the initial ready event reveal a still-loading Dashboard.
     if (dashboardWindowReady) showDashboardWindow(dashboardWindow);
@@ -7014,12 +7380,15 @@ function createDashboardWindow() {
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
-      nodeIntegration: false
+      nodeIntegration: false,
+      zoomFactor: clampZoom(previewZoomFactor ?? settings.zoomFactor)
     }
   };
   const win = new BrowserWindow(windowOptions);
   dashboardWindow = win;
   dashboardWindowReady = false;
+  win.webContents.once('did-finish-load', () => applyZoomFactor(win, previewZoomFactor ?? settings.zoomFactor));
+  win.webContents.on('before-input-event', (event, input) => handleZoomShortcut(event, input, win));
   updateDesktopLiveRate();
   applyWindowsChrome(win, { round: true });
   suppressLinuxSystemContextMenu(win);
@@ -7087,16 +7456,17 @@ function createDashboardWindow() {
       pendingDashboardWindowBounds = null;
       updateDesktopLiveRate();
     }
+    quitIfOnlyAuxiliaryWindowsRemain();
   });
-  win.loadFile(path.join(__dirname, 'renderer', 'dashboard', 'dashboard.html'))
+  win.loadFile(path.join(__dirname, 'renderer', 'dashboard', 'dashboard.html'), playRecap ? { query: { recap: 'play' } } : {})
     .catch((error) => discardFailedDashboardWindow(win, `load failed: ${error.message}`));
   return win;
 }
 
-async function getSyncedFixedPeriod(snapshotId, source, selection, deviceId) {
+async function getSyncedFixedPeriod(snapshotId, source, selection, request) {
   const stats = rendererSnapshots.get(snapshotId, source);
-  if (selection === 'allTimeProjects') return resolveAllTimeProjects(stats, source, deviceId);
-  return resolveSyncedPeriodForStats(stats, source, selection);
+  if (selection === 'allTimeProjects') return resolveAllTimeProjects(stats, source, request);
+  return resolveSyncedPeriodForStats(stats, source, selection, { includeDevicePeriods: request?.includeDevicePeriods === true });
 }
 
 async function resolveAllTimeProjects(stats, source, id) {
@@ -7128,7 +7498,7 @@ async function resolveAllTimeProjects(stats, source, id) {
   }
 }
 
-async function resolveSyncedPeriodForStats(stats, source, selection, { loadHistory, onRangeReadMiss, accountingOnly = false, deviceId = null } = {}) {
+async function resolveSyncedPeriodForStats(stats, source, selection, { loadHistory, onRangeReadMiss, accountingOnly = false, deviceId = null, includeDevicePeriods = false } = {}) {
   const revisions = stats?.fixedRangeRevisions || {};
   const legacyPeriod = selection === 'today' || selection === 'month';
   if (mode !== 'sync' || source !== hubModeGeneration || (!legacyPeriod && !fixedPeriodRangesApi.isDerived(selection))
@@ -7151,17 +7521,19 @@ async function resolveSyncedPeriodForStats(stats, source, selection, { loadHisto
       );
     });
   };
+  let historyRead;
   const history = async (devices) => {
     if (!config.historyEnabled) return null;
     try {
-      const resolved = await (loadHistory ? loadHistory() : resolveCompleteHistoryWithDevices(config));
+      historyRead ??= loadHistory ? loadHistory() : resolveCompleteHistoryWithDevices(config);
+      const resolved = await historyRead;
       return resolved && historyFallbackForDevices(selection, devices, resolved.deviceHistories, options);
     } catch (_) { return null; }
   };
   const devices = deviceId === null ? stats.devices || [] : stats.devices.filter(d => d.deviceId === deviceId);
   const fixed = legacyPeriod
     ? await resolveSyncedSessionPeriod(selection, stats.devices || [], revisions, { ...options, read })
-    : await resolveSyncedFixedPeriod(selection, devices, revisions, { ...options, localDevice, read, history, onRangeReadMiss, accountingOnly });
+    : await resolveSyncedFixedPeriod(selection, devices, revisions, { ...options, localDevice, read, history, onRangeReadMiss, accountingOnly, includeDevicePeriods });
   if (!fixed || source !== hubModeGeneration) return null;
   const current = config.hubMode === 'icloud'
     ? config.icloudSync?.getStats() : currentHubStatsCache();
@@ -7268,6 +7640,21 @@ app.whenReady().then(() => {
     return;
   }
   ensureSettingsLoaded();
+  const onboardingDecision = shouldShowFirstLaunchOnboarding({
+    settings,
+    savedSettings: onboardingReadContext.savedSettings,
+    settingsFileExisted: onboardingReadContext.settingsFileExisted,
+    preExistingArtifacts: onboardingReadContext.preExistingArtifacts,
+    userDataDir: app.getPath('userData'),
+    sharedDataDir: sharedDataDir(),
+    env: process.env,
+    argv: process.argv
+  });
+  if (onboardingDecision.shouldPersistMigration) {
+    settings.onboardingCompleted = true;
+    settings.onboardingVersion = ONBOARDING_VERSION;
+    saveSettings();
+  }
   powerMonitor.on('lock-screen', suspendScreenUi);
   powerMonitor.on('unlock-screen', resumeScreenUi);
   void sessionProxy.apply();
@@ -7276,6 +7663,7 @@ app.whenReady().then(() => {
   // it — nothing else in the app would notice the change.
   nativeTheme.on('updated', () => {
     if (applyNativeMaterial()) pushSettingsToRenderer();
+    onboardingController?.notifySystemThemeChanged();
     // Rebuilds the dock only when Reduce Transparency moved its material.
     if (edgeDockController?.isRunning()) edgeDockController.sync();
     if (notchController?.isRunning()) notchController.sync();
@@ -7312,7 +7700,10 @@ app.whenReady().then(() => {
     });
   });
   applyMacActivationPolicy();
+  onboardingDeferredInitialReveal = onboardingDecision.show;
+  suppressInitialMainWindowReveal = onboardingDecision.show;
   startMainWindow();
+  suppressInitialMainWindowReveal = false;
   idleHeapCollector = createIdleHeapCollector({
     isIdle: appIsIdleForHeapCollection,
     collectRenderers() {
@@ -7352,12 +7743,14 @@ app.whenReady().then(() => {
     }
   });
   void hydrateCodexManagedWorkspaceLabels();
+  cursorAccountService().startSessionRenewal();
   if (settings.discordRpcEnabled) startDiscordRpc();
   rateCache = readRateCache();
   applyEffectiveRates();                 // use cache/defaults immediately, avoid first-paint gap
   refreshExchangeRates();                // non-blocking: only fetches when stale
   rateRefreshTimer = setInterval(() => { refreshExchangeRates(); }, 6 * 60 * 60 * 1000);
   syncDockSurfaces();
+  syncSystemBinding();
   ipcMain.handle('settings:get', () => settingsForRenderer());
   ipcMain.handle('appearance:getBackgroundImage', () => getBackgroundImage(app.getPath('userData')));
   ipcMain.handle('appearance:chooseBackgroundImage', async (event) => {
@@ -7377,6 +7770,32 @@ app.whenReady().then(() => {
   });
 
   desktopSubscriptions.registerIpc(ipcMain);
+  const isLeaderboardPage = event => [mainWindow, dashboardWindow].some(win =>
+    win && !win.isDestroyed() && event.senderFrame === win.webContents.mainFrame);
+  const rankingUrl = leaderboardUrl(process.env.TOKEN_MONITOR_LEADERBOARD_URL);
+  leaderboard = connectLeaderboard({
+    url: rankingUrl,
+    // Undici cannot inherit Chromium's proxy or PAC routing.
+    socketDirect: process.env.TOKEN_MONITOR_LEADERBOARD_SESSIONS === '1' ? async () => {
+      if (networkProxySource(settings || {}, process.env) !== 'system') return false;
+      await sessionProxy.ensureReady();
+      const route = await session.defaultSession.resolveProxy(rankingUrl.replace(/^http/, 'ws') + '/v1/session');
+      return route === 'DIRECT' && networkProxySource(settings || {}, process.env) === 'system';
+    } : undefined,
+    onOpened: widgetInvites.leaderboardSeen,
+    userData: app.getPath('userData'), fetch: electronLimitsFetch(), ipcMain,
+    openExternal: (url) => shell.openExternal(url), getCredentialStore: ensureCredentialStore,
+    language: trayMenuLocale,
+    localDeviceId: () => settings.deviceId,
+    historyState: () => leaderboardHistoryState(leaderboardHistoryOptions(), settings.deviceId),
+    loadDevices: () => resolveLeaderboardDevices(leaderboardHistoryOptions(), settings.deviceId),
+    lookupPrice: lookupModelPricing,
+    isOwnPage: isLeaderboardPage,
+    push: (status) => {
+      sendMainWindowEvent('leaderboard:push', status);
+      if (dashboardWindow && !dashboardWindow.isDestroyed()) sendWhenRendererReady(dashboardWindow.webContents, 'leaderboard:push', status);
+    }
+  });
 
   ipcMain.handle('sessionUsageArchive:clear', async () => {
     // A worker-hosted collector writes both archives from its own thread, so it
@@ -7542,6 +7961,9 @@ app.whenReady().then(() => {
   // exact same normalization, runtime reconfigure and limit invalidation.
   function applySettingsPatch(patch, onDotsVisibilityRefresh = () => {}, limitContext = {}) {
     patch = prepareHubProfilePatch(settings, patch);
+    if (patch.hubHostHttpsUrl !== undefined) {
+      patch = { ...patch, hubHostHttpsUrl: normalizeHubHostHttpsUrl(patch.hubHostHttpsUrl) };
+    }
     const skinSelection = preparePluginSkinSettings(patch, settings, pluginRuntime);
     patch = skinSelection.patch;
     const contentRuntime = getSyncContentRuntime();
@@ -7556,6 +7978,13 @@ app.whenReady().then(() => {
     const previousProxyKey = JSON.stringify([settings.proxyUrl || '', settings.noProxy || '']);
     const normalizedCurrency = patch.currency !== undefined ? normalizeCurrency(patch.currency, settings.currency) : normalizeCurrency(settings.currency);
     const normalizedPatch = { ...patch, currency: normalizedCurrency };
+    // Only the dedicated system monitor settings IPC can grant publication.
+    delete normalizedPatch.systemShareTarget;
+    if ('systemMonitorEnabled' in normalizedPatch) {
+      normalizedPatch.systemMonitorEnabled = patch.systemMonitorEnabled === true;
+      // Turning monitoring back on never renews an earlier sharing grant.
+      if (!normalizedPatch.systemMonitorEnabled || settings.systemMonitorEnabled !== true) normalizedPatch.systemShareTarget = null;
+    }
     delete normalizedPatch.antigravityLocalLimitsEnabled;
     // Only Cursor's explicit account lifecycle can assign manual ownership.
     delete normalizedPatch.cursorManualAccountIds;
@@ -7630,6 +8059,7 @@ app.whenReady().then(() => {
       deviceId: (patch.deviceId !== undefined ? String(patch.deviceId).trim() : settings.deviceId) || defaultDeviceId(),
       clients: patch.clients !== undefined ? clientsCsvForSetting(patch.clients, '') : clientsCsvForSetting(settings.clients, DEFAULT_CLIENTS),
       codexDotsEnabled: parseBoolean(patch.codexDotsEnabled ?? settings.codexDotsEnabled, false),
+      codexCloudEnabled: parseBoolean(patch.codexCloudEnabled ?? settings.codexCloudEnabled, false),
       codexDotsVisible: parseBoolean(patch.codexDotsVisible ?? settings.codexDotsVisible, true),
       customScanPaths: normalizeCustomScanPaths(patch.customScanPaths ?? settings.customScanPaths),
       refreshMs: Math.max(5000, Number(patch.refreshMs ?? settings.refreshMs ?? 15000)),
@@ -7683,6 +8113,8 @@ app.whenReady().then(() => {
       currencyRates: patch.currencyRates !== undefined ? normalizeCurrencyOverrides(patch.currencyRates) : normalizeCurrencyOverrides(settings.currencyRates),
       language: patch.language !== undefined ? normalizeLanguageSetting(patch.language, settings.language) : normalizeLanguageSetting(settings.language),
       startAtLogin: loginItemEnabledHere() ? parseBoolean(patch.startAtLogin ?? settings.startAtLogin, false) : false,
+      onboardingCompleted: parseBoolean(patch.onboardingCompleted ?? settings.onboardingCompleted, false),
+      onboardingVersion: Math.max(0, Math.round(Number(patch.onboardingVersion ?? settings.onboardingVersion) || 0)),
       automaticAppUpdates: parseBoolean(patch.automaticAppUpdates ?? settings.automaticAppUpdates, false),
       // A hand-edited settings.json value the form would refuse is kept as-is
       // so the transport fails closed on it rather than silently going direct.
@@ -7736,13 +8168,19 @@ app.whenReady().then(() => {
     // provider's interval.
     const proxySettingChanged = JSON.stringify([settings.proxyUrl || '', settings.noProxy || '']) !== previousProxyKey;
     void sessionProxy.apply().then((sessionChanged) => {
+      if (sessionChanged && !proxySettingChanged) leaderboard?.disconnect();
       if (proxySettingChanged || sessionChanged) return queueLimitInvalidation({ all: true }, 'settings-change');
       return null;
     }).catch((error) => console.log(`[limits-runtime] proxy refresh failed: ${error.message}`));
+    if (proxySettingChanged) leaderboard?.disconnect();
     if (settings.automaticAppUpdates && !previousAutomaticAppUpdates) {
       runAppUpdateCheck({ bypassCooldown: true }).catch(() => {});
     }
-    if (patch.zoomFactor !== undefined) applyZoomFactor();
+    if (patch.zoomFactor !== undefined) {
+      previewZoomFactor = null;
+      applyZoomFactor();
+      applyZoomFactor(dashboardWindow);
+    }
     const publication = planSettingsPublication(previousRuntimeSettings, settings, patch);
     if (publication.ratesTouched) {
       if (rateCache === null) rateCache = readRateCache();
@@ -7762,6 +8200,7 @@ app.whenReady().then(() => {
     if (widgetHistorySourceChanged && !runtimeChange.modeStructural) {
       refreshMacWidgetHistorySource();
     }
+    if (widgetHistorySourceChanged) leaderboard?.historyChanged();
     const limitInvalidations = settingsLimitInvalidationPlan(runtimeChange, limitContext.ensureLimitProvider);
     if (runtimeChange.modeStructural || (receiverPermissionChanged && settings.hubMode === 'host')) {
       for (const { scope, reason, options } of limitInvalidations) {
@@ -7810,8 +8249,12 @@ app.whenReady().then(() => {
     const win = BrowserWindow.fromWebContents(event.sender);
     syncNativeMaterialVisibility(win, nativeMaterialOptions({ ...settings, ...patch }, win === dashboardWindow));
     if (win === mainWindow || win === dashboardWindow) previewDockAppearance(patch);
-    if (patch && patch.zoomFactor !== undefined && mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.setZoomFactor(clampZoom(patch.zoomFactor));
+    if (patch && patch.zoomFactor !== undefined) {
+      const zoomFactor = clampZoom(patch.zoomFactor);
+      previewZoomFactor = zoomFactor;
+      for (const target of [mainWindow, dashboardWindow]) {
+        if (target && !target.isDestroyed()) target.webContents.setZoomFactor(zoomFactor);
+      }
     }
     if (patch && patch.edgeDockCustomScale !== undefined && edgeDockController?.isRunning()) {
       edgeDockController.previewScale(patch.edgeDockCustomScale);
@@ -7905,6 +8348,7 @@ app.whenReady().then(() => {
   ipcMain.handle('floatingBubble:move', (_event, delta) => {
     if (!mainWindow || mainWindow.isDestroyed() || !floatingBubbleState.collapsed) return false;
     const current = mainWindow.getBounds();
+    const layoutBounds = floatingBubbleLayoutBounds(current, floatingBubbleState.contentSize, floatingBubbleState.collapsedBounds);
     const hasDragOffset = delta && (
       Object.hasOwn(delta, 'offsetX') ||
       Object.hasOwn(delta, 'offsetY') ||
@@ -7920,15 +8364,11 @@ app.whenReady().then(() => {
     const collapsedArea = collapsedAreaForDisplay(display);
     const margin = collapsedMargin();
     const target = cursor
-      ? dragFloatingBubbleBounds(drop ? { ...current, ...floatingBubbleState.contentSize } : current, collapsedArea, cursor, delta, margin)
-      : moveFloatingBubbleBounds(current, collapsedArea, delta, margin);
+      ? dragFloatingBubbleBounds(layoutBounds, collapsedArea, cursor, delta, margin)
+      : moveFloatingBubbleBounds(layoutBounds, collapsedArea, delta, margin);
     if (!target) return false;
     updateBubblePosition(target, collapsedArea);
-    if (!drop && target.width === current.width && target.height === current.height && typeof mainWindow.setPosition === 'function') {
-      mainWindow.setPosition(target.x, target.y, false);
-    } else {
-      mainWindow.setBounds(target);
-    }
+    applyFloatingBubbleBounds(mainWindow, target);
     persistBoundsSoon();
     return true;
   });
@@ -7971,7 +8411,7 @@ app.whenReady().then(() => {
     return true;
   });
   ipcMain.handle('usage:fullScan', (event) => {
-    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) return 'unavailable';
+    if (!isLeaderboardPage(event)) return 'unavailable';
     return scanFullUsage();
   });
   ipcMain.handle('stats:get', async (event, options) => {
@@ -8083,7 +8523,7 @@ app.whenReady().then(() => {
     if (snapshotSource != null && snapshotSource !== hubModeGeneration) return null;
     return readSessionDetailForPlatform({
       client, sessionId, period, sessionCost, reasonixSessionRef,
-      customScanPaths: client === 'codex' || client === 'antigravity'
+      customScanPaths: ['claude', 'codex', 'antigravity'].includes(client)
         ? { [client]: settings?.customScanPaths?.[client] } : undefined
     }, {
       lookupModelPricing, getPricingRevision: () => pricingFingerprint({ pricingPath: customPricingPath() })
@@ -8130,7 +8570,9 @@ app.whenReady().then(() => {
     customScanClientIds: CUSTOM_SCAN_CLIENT_IDS,
     loginItemSupported: loginItemEnabledHere(),
     loginItemOpenAtLogin: currentLoginItemState(),
-    systemDarkUi: currentSystemDarkTrayUi()
+    skipTaskbarSupported: process.platform === 'win32' || process.platform === 'darwin' || supportsLinuxSkipTaskbar(),
+    systemDarkUi: currentSystemDarkTrayUi(),
+    leaderboardAvailable: Boolean(leaderboardUrl(process.env.TOKEN_MONITOR_LEADERBOARD_URL))
   }));
   ipcMain.handle('diagnostics:generate', async () => {
     const report = await diagnosticReportGenerator.generate();
@@ -8211,6 +8653,12 @@ app.whenReady().then(() => {
   });
   ipcMain.handle('app:openUserData', () => shell.openPath(app.getPath('userData')));
   ipcMain.handle('antigravity:accounts', () => antigravityAccountsForRenderer());
+  require('./providers/antigravity/cliIpc').registerCliAccounts({
+    ipcMain, getWindow: () => mainWindow, getService: antigravityCliAccountService,
+    getQuotaSource: () => settings?.antigravityQuotaSource,
+    getLinkedAccounts: antigravityAccountsForRenderer,
+    queueLimitInvalidation
+  });
   ipcMain.handle('workbuddy:accounts', () => workbuddyAccountsForRenderer());
   ipcMain.handle('workbuddy:addAccount', (_event, realm) => workbuddyAccountOperation((service) => service.addAccount(realm)));
   ipcMain.handle('workbuddy:cancelLogin', () => workbuddyManagedAccountService?.cancelLogin() || false);
@@ -8315,7 +8763,7 @@ app.whenReady().then(() => {
       }, {
         openExternal: (url) => shell.openExternal(url),
         copyToClipboard: (text) => clipboard.writeText(String(text || '')),
-        fetch
+        fetch: electronLimitsFetch()
       });
       if (copilotLoginController !== controller) {
         return { ok: false, error: copilotLoginErrorMessage({ status: 'cancelled' }), flowId };
@@ -8359,23 +8807,239 @@ app.whenReady().then(() => {
     }
     actionWindowForEvent(BrowserWindow, event, mainWindow)?.close();
   });
+  ipcMain.on('system:open', (event,metric) => {
+    if (event.sender === mainWindow?.webContents && event.senderFrame === event.sender.mainFrame) showSystemMetric(metric);
+  });
   ipcMain.handle('dashboard:open', () => {
     if (screenUiSuspended) return false;
     createDashboardWindow();
     return true;
   });
+
+  function hasMacHardwareNotch() {
+    if (process.platform !== 'darwin') return false;
+    const caps = notchController?.getCapabilities?.();
+    if (typeof caps?.hasHardwareNotch === 'boolean') return caps.hasHardwareNotch;
+    try {
+      const probe = readMacNotchScreens();
+      const displays = screen.getAllDisplays();
+      const byId = new Map((probe.screens || []).map((entry) => [entry.displayId, entry]));
+      return displays.some((display) => notchGeometry(display, byId.get(display.id)).notched);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function clearOnboardingPreviewOverrides({ resync = true } = {}) {
+    if (!onboardingPreviewOverrides) return;
+    onboardingPreviewOverrides = null;
+    if (!resync) return;
+    if (shouldCreateTray(settings)) ensureTray();
+    else destroyTray();
+    applyNativeMaterial();
+    pushSettingsToRenderer();
+  }
+
+  function revealMainWindowAfterOnboarding() {
+    onboardingDeferredInitialReveal = false;
+    if (settings.trayMode) return;
+    applyMacActivationPolicy({ mainWindowVisible: true });
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      revealWindow(mainWindow);
+      mainWindow.focus();
+    } else {
+      createWindow();
+    }
+  }
+
+  function ensureOnboardingController() {
+    if (onboardingController) return onboardingController;
+    onboardingController = createOnboardingController({
+      BrowserWindow,
+      ipcMain,
+      nativeTheme,
+      shell,
+      platform: process.platform,
+      osRelease: os.release(),
+      appWindowIcon,
+      applyWindowsChrome,
+      suppressLinuxSystemContextMenu,
+      attachNativeMaterialVisibility,
+      syncNativeMaterialVisibility,
+      getNativeMaterialState,
+      syncWindowsBackdrop,
+      isAllowedExternalUrl,
+      getSettings: () => settings,
+      getEnvironmentInfo: () => ({
+        hasHardwareNotch: hasMacHardwareNotch(),
+        edgeDockSupported: edgeDockSupported(),
+        loginItemSupported: loginItemEnabledHere(),
+        loginItemOpenAtLogin: currentLoginItemState(),
+        wslInstalled: getOnboardingWslInstalled()
+      }),
+      getLatestDiscovery: () => {
+        const localInput = selectLocalOnboardingStats(latestStats);
+        if (!localInput) {
+          return {
+            tools: [],
+            totalToolsCount: 0,
+            limitsCount: 0,
+            totalTokens30d: 0,
+            scanPhase: 'scanning',
+            wslActive: process.platform === 'win32' && settings?.wslScanEnabled === true,
+            wslInstalled: getOnboardingWslInstalled()
+          };
+        }
+        return extractDiscoveredTools(localInput, {
+          scanPhase: lastCollectedDevice ? 'complete' : (localInput.nativeRangesPending === true ? 'scanning' : 'partial'),
+          wslActive: process.platform === 'win32' && settings?.wslScanEnabled === true,
+          wslInstalled: getOnboardingWslInstalled()
+        });
+      },
+      onEnsureScanStarted: () => {
+        if (!deviceRuntimeHandle && mode === 'idle') startMode();
+      },
+      onPreviewPresence: (presence) => {
+        const nextOverrides = { ...(onboardingPreviewOverrides || {}) };
+        if (process.platform === 'darwin' && typeof presence.notch === 'boolean') {
+          nextOverrides.notchEnabled = presence.notch;
+        }
+        if (edgeDockSupported() && typeof presence.edgeDock === 'boolean') {
+          nextOverrides.edgeDockEnabled = presence.edgeDock;
+        }
+        if (typeof presence.tray === 'boolean') {
+          nextOverrides.showTrayIcon = presence.tray;
+        }
+        onboardingPreviewOverrides = nextOverrides;
+        if (typeof presence.tray === 'boolean') {
+          if (shouldCreateTray(settingsWithOnboardingPreview())) ensureTray();
+          else destroyTray();
+        }
+        syncDockSurfaces();
+      },
+      onPreviewAppearance: (patch) => {
+        const nextOverrides = { ...(onboardingPreviewOverrides || {}) };
+        if (patch.systemGlass !== undefined) nextOverrides.systemGlass = patch.systemGlass;
+        if (patch.macBackdrop !== undefined) nextOverrides.macBackdrop = patch.macBackdrop;
+        if (patch.windowsBackdrop !== undefined) nextOverrides.windowsBackdrop = patch.windowsBackdrop;
+        if (patch.glassOpacity !== undefined) nextOverrides.glassOpacity = patch.glassOpacity;
+        if (patch.glassBlur !== undefined) nextOverrides.glassBlur = patch.glassBlur;
+        if (patch.macGlassFollowSystem !== undefined) nextOverrides.macGlassFollowSystem = patch.macGlassFollowSystem;
+        if (patch.themeBase !== undefined) nextOverrides.themeBase = patch.themeBase;
+        if (patch.themeColors !== undefined) nextOverrides.themeColors = cloneSettingsSnapshot(patch.themeColors);
+        if (patch.macGlassLightColors !== undefined) nextOverrides.macGlassLightColors = cloneSettingsSnapshot(patch.macGlassLightColors);
+        if (patch.macGlassDarkColors !== undefined) nextOverrides.macGlassDarkColors = cloneSettingsSnapshot(patch.macGlassDarkColors);
+        onboardingPreviewOverrides = nextOverrides;
+        applyNativeMaterial();
+        pushSettingsToRenderer();
+      },
+      onComplete: (selection, context) => {
+        const previousPreview = onboardingPreviewOverrides;
+        clearOnboardingPreviewOverrides({ resync: false });
+        const { patch, showMainWindowAfterExit } = buildOnboardingCompletionPatch(selection, settings, {
+          mode: context.mode,
+          platform: process.platform,
+          liquidGlassSupported: context.liquidGlassSupported,
+          edgeDockSupported: edgeDockSupported(),
+          systemDark: context.systemDark,
+          loginItemSupported: loginItemEnabledHere()
+        });
+        try {
+          applySettingsPatch(patch);
+        } catch (error) {
+          onboardingPreviewOverrides = previousPreview;
+          throw error;
+        }
+        if (typeof patch.startAtLogin === 'boolean' && settings.startAtLogin !== patch.startAtLogin) {
+          console.warn(`[onboarding] login item could not be set to ${patch.startAtLogin}; observed ${settings.startAtLogin}`);
+        }
+        if (showMainWindowAfterExit) {
+          revealMainWindowAfterOnboarding();
+        } else {
+          onboardingDeferredInitialReveal = false;
+        }
+      },
+      onCancel: ({ mode: cancelMode, language, nativeClose }) => {
+        clearOnboardingPreviewOverrides({ resync: true });
+        if (cancelMode === 'first-launch') {
+          try {
+            applySettingsPatch({
+              onboardingCompleted: true,
+              onboardingVersion: ONBOARDING_VERSION,
+              ...(language ? { language } : {})
+            });
+          } catch (error) {
+            if (nativeClose) {
+              revealMainWindowAfterOnboarding();
+            }
+            throw error;
+          }
+          revealMainWindowAfterOnboarding();
+        } else if (onboardingDeferredInitialReveal) {
+          revealMainWindowAfterOnboarding();
+        } else if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) {
+          mainWindow.focus();
+        }
+      },
+      onWindowClosed: quitIfOnlyAuxiliaryWindowsRemain
+    });
+    return onboardingController;
+  }
+
+  ipcMain.handle('onboarding:replay', () => {
+    ensureOnboardingController().open({ mode: 'replay' });
+    return true;
+  });
+
+  if (onboardingDecision.show) {
+    ensureOnboardingController().open({ mode: onboardingDecision.mode });
+  }
   ipcMain.handle('dashboard:getHistory', (_event, options) => getDashboardHistory(options));
+  registerDashboardRecapIpc(ipcMain, {
+    getDashboardWindow: () => dashboardWindow,
+    nativeImage,
+    clipboard,
+    ClipboardItem,
+    dialog,
+    getDownloadsPath: () => app.getPath('downloads'),
+    writeFile: (filePath, data) => fs.promises.writeFile(filePath, data)
+  });
+  recapVideoExporter = registerDashboardRecapVideoIpc(ipcMain, {
+    getDashboardWindow: () => dashboardWindow,
+    dialog,
+    getDownloadsPath: () => app.getPath('downloads'),
+    getSession: (partition) => {
+      const part = session.fromPartition(partition);
+      part.webRequest.onHeadersReceived((details, callback) => {
+        callback({
+          responseHeaders: {
+            ...details.responseHeaders,
+            'Content-Security-Policy': [contentSecurityPolicyForRequest(details)]
+          }
+        });
+      });
+      return part;
+    },
+    createWindow: (options) => new BrowserWindow(options),
+    videoHtmlPath: path.join(__dirname, 'renderer', 'dashboard', 'recap', 'videoExport.html'),
+    videoPreloadPath: path.join(__dirname, 'dashboard', 'recapVideoPreload.js')
+  });
+  registerWidgetInviteIpc(ipcMain, widgetInvites);
   ipcMain.handle('stats:fixedPeriod', (_event, ...args) => getSyncedFixedPeriod(...args));
   ipcMain.on('dashboard:ready', (event) => {
     const win = BrowserWindow.fromWebContents(event.sender);
     if (!win || win !== dashboardWindow || win.isDestroyed()) return;
-    // A shared renderer can retain an opaque canvas over the native material.
-    // Restore transparency after load, before revealing the prepared Dashboard.
-    if (process.platform === 'darwin') win.setBackgroundColor('#00000000');
+    // A shared renderer can retain an opaque canvas over the transparent window
+    // or native material. Restore transparency after load, before revealing.
+    if (process.platform === 'darwin' || process.platform === 'linux') win.setBackgroundColor('#00000000');
     const bounds = dashboardWindowReady ? null : restoredDashboardBounds();
     dashboardWindowReady = true;
     dashboardLiveRatesSent = null;
     showDashboardWindow(win, bounds);
+    if (win.pendingSystemMetric && systemMonitor) {
+      win.webContents.send('system:focus',win.pendingSystemMetric);
+      win.pendingSystemMetric = null;
+    }
   });
   ipcMain.on('dashboard:openAppSettings', (event) => {
     if (event.sender === dashboardWindow?.webContents && event.senderFrame === event.sender.mainFrame) openSettingsFromTray();
@@ -8411,6 +9075,7 @@ app.whenReady().then(() => {
       pluginRuntime = createPluginRuntime({
         fetchImpl: electronLimitsFetch(),
         onLimitsChanged: pluginQuotaChanged,
+        onPageWindowClosed: quitIfOnlyAuxiliaryWindowsRemain,
         getAppSettings: settingsForRenderer,
         electron: { app, BrowserWindow, utilityProcess: require('electron').utilityProcess, Notification, ipcMain, nativeImage, nativeTheme, session, shell, dialog },
         userDataDir: app.getPath('userData'),
@@ -8533,15 +9198,20 @@ app.on('render-process-gone', (_event, contents, details) => {
 // then keep performQuit synchronous through to the exit. No preventDefault:
 // taking the quit over would cancel an OS-initiated logout or restart on macOS.
 app.on('before-quit', () => {
+  leaderboard?.disconnect();
   quitRequested = true;
+  if (typeof recapVideoExporter !== 'undefined') recapVideoExporter?.cancelActive();
+  widgetInvites.flushPending();
   cancelMainWindowHibernate();
   idleHeapCollector?.stop();
   limitsHistoryController?.dispose();
   limitsHistoryStore?.closeSync();
   // An updater can abort this quit; subsequent reads need an open store.
   limitsHistoryStore = null;
+  antigravityCliAccountsOwner?.cancelLogin();
   cancelAntigravityManagedAccountLogin();
   workbuddyManagedAccountService?.cancelLogin();
+  void cursorAccountsOwner?.cancelBrowserLogin();
   resetMacWidgetReloadThrottle();
   if (rateRefreshTimer) clearInterval(rateRefreshTimer);
   if (appUpdateBackgroundTimer) clearInterval(appUpdateBackgroundTimer);
@@ -8550,6 +9220,7 @@ app.on('before-quit', () => {
   dockSessionExpiry.cancel();
   edgeDockController?.stop();
   notchController?.dispose();
+  if (typeof onboardingController !== 'undefined') onboardingController?.close();
   releaseStationarySpace();
   clearTimeout(notchRateTimer);
   electronWorkbuddyLocalAuth.dispose();

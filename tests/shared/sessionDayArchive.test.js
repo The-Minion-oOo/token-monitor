@@ -156,7 +156,8 @@ test('watch ticks without past days leave the retained days alone', () => {
   assert.equal(watched.sessions['claude:s'].days[dayKey(1)].session.totalTokens, 30);
 });
 
-test('the SQLite store keeps the days and the transform publishes no past-day input', () => {
+test('the SQLite store keeps the days and the transform publishes no past-day input', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW });
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-session-days-'));
   try {
     const store = createSessionUsageArchiveStore({ databasePath: path.join(dir, 'archive.sqlite'), path: path.join(dir, 'archive.json') });
@@ -207,6 +208,16 @@ test('a restored range row takes the decorated title and project of All Time', (
   assert.equal(restored.title, 'Renamed in T3');
   assert.equal(restored.projectId, 'p1');
   assert.equal(restored.projectLabel, 'Right project');
+});
+
+test('a restored range row takes the T3 identity of All Time as one fact', () => {
+  const archive = capture(normalizeSessionUsageArchive({}), fullTick({
+    allTime: period(row('moved', 50, { t3ThreadId: 'new-thread' })),
+    days: { [dayKey(1)]: period(row('moved', 50, { t3ThreadId: 'old-thread', t3ParentThreadId: 'old-parent' })) }
+  }));
+  const restored = applySessionDayArchive(last7(), archive, { now: NOW }).nativeRanges.last7.sessions['claude:moved'];
+  assert.equal(restored.t3ThreadId, 'new-thread');
+  assert.equal(restored.t3ParentThreadId, undefined);
 });
 
 test('a merged-id copy of a split session is not added twice', () => {

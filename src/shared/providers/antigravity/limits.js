@@ -6,7 +6,8 @@ const { mergedOwnerAccounts } = require('../../limits/ownerAccountSlots');
 
 const antigravityOAuth = require('./oauth');
 const { readAntigravityCliQuota } = require('./cliQuota');
-const { normalizeAntigravityQuotaSource } = require('./quotaSource');
+const { cliDeviceKey } = require('./cliDeviceKey');
+const { antigravityReadsCli, normalizeAntigravityQuotaSource } = require('./quotaSource');
 const antigravityProbe = require('./probe');
 const { quotaGroupFromLabel } = require('./corePolicy');
 const {
@@ -49,8 +50,8 @@ function mapAntigravitySnapshot(snapshot, { nowMs, source = 'rpc', account = nul
   const updatedAt = nowIso(nowMs ?? Date.now());
   const accountEmail = String(snapshot?.accountEmail || account?.accountEmail || '').trim().toLowerCase();
   const accountLabel = snapshot?.accountPlan ? antigravityPlanLabelFromParts(snapshot.accountPlan) : '';
-  const accountKey = source === 'cli' ? hashKey('antigravity', 'agy-cli', deviceId || defaultDeviceId())
-    : accountEmail ? antigravityOAuth.accountKey(accountEmail)
+  const accountKey = accountEmail ? antigravityOAuth.accountKey(accountEmail)
+    : source === 'cli' ? cliDeviceKey(deviceId || defaultDeviceId())
       : hashKey('antigravity', snapshot?.accountPlan || account?.id || 'default');
   const legacyPools = source === 'oauth' ? snapshot?.pools || [] : [];
   const windows = Array.isArray(snapshot?.windows)
@@ -176,8 +177,8 @@ async function fetchAntigravityLimits(options = {}, deps = {}) {
       || (!scope.accountKey || scope.accountKey === account.accountKey)
       && (!scope.accountEmail || scope.accountEmail === account.accountEmail));
 
-  // The official usage report is anonymous. Do not substitute it for a
-  // managed Google account, even when only one account is configured.
+  // Keep the CLI scoped to its own observed login. Managed Google accounts
+  // refresh through their own sources even when only one is configured.
   const previousRows = options.previousLimits?.providers || [];
   const retireLocalSource = (row, source) => row?.status === 'ok'
     ? previousRows.filter(old => old.provider === 'antigravity' && old.source === source
@@ -188,11 +189,19 @@ async function fetchAntigravityLimits(options = {}, deps = {}) {
 
   if (quotaSource === 'cli' && scope) return [];
 
-  if (quotaSource === 'cli' || (quotaSource === 'auto' && accounts.length === 0 && !scope)) {
-    const readCli = deps.antigravityCliQuota || readAntigravityCliQuota;
+  if (!scope && antigravityReadsCli(quotaSource, accounts)) {
     let cliStatus = 'notConfigured';
     try {
-      const cli = await readCli(deps);
+      const cli = deps.antigravityCliQuota
+        ? await deps.antigravityCliQuota(deps, quotaSource === 'cli')
+        : await readAntigravityCliQuota(deps);
+      if (Array.isArray(cli)) {
+        const rows = cli.map(snapshot => mapAntigravitySnapshot(snapshot, { nowMs, source: 'cli', deviceId: options.deviceId }));
+        const keys = new Set(rows.map(row => row.accountKey));
+        return rows.concat(previousRows.filter(old => old.provider === 'antigravity'
+          && old.source === 'cli' && old.accountKey && !keys.has(old.accountKey))
+          .map(old => ({ provider: 'antigravity', accountKey: old.accountKey, removed: true })));
+      }
       if (cli) {
         const reading = mapAntigravitySnapshot(cli, { nowMs, source: 'cli', deviceId: options.deviceId });
         const removals = retireLocalSource(reading, 'cli');
@@ -203,11 +212,11 @@ async function fetchAntigravityLimits(options = {}, deps = {}) {
       deps.noteLimitFailure?.(error, { source: 'cli' });
       cliStatus = providerStatusFromError(error);
     }
-    const previousCli = previousRows.find(row => row.provider === 'antigravity'
-      && row.source === 'cli' && row.windows?.length);
-    const staleCli = previousCli && { ...previousCli, status: 'unavailable' };
+    const staleRows = previousRows.filter(row => row.provider === 'antigravity'
+      && row.source === 'cli' && row.windows?.length).map(row => ({ ...row, status: 'unavailable' }));
+    const [staleCli] = staleRows;
     if (quotaSource === 'cli') {
-      return staleCli || normalizeLimitProvider({
+      return staleRows.length > 1 ? staleRows : staleCli || normalizeLimitProvider({
         provider: 'antigravity', source: 'cli', status: cliStatus, updatedAt: nowIso(nowMs), windows: []
       });
     }

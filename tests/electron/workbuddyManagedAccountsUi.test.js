@@ -46,7 +46,8 @@ function settingsHarness(api = {}, providers = []) {
   const owner = require('../../src/electron/renderer/limits/providerOwners/workbuddy').create({
     ...context, initial: state, getSettings: () => state.settings,
     getAccountContext: () => ({ settings: state.settings }), preserveScroll: fn => fn(),
-    localProviderStatuses: id => context.localProviderStatuses(id)
+    localProviderStatuses: id => context.localProviderStatuses(id),
+    strictLocalProviderStatuses: id => (context.strictLocalProviderStatuses || context.localProviderStatuses)(id)
   });
   for (const key of Object.keys(owner.state)) Object.defineProperty(state, key, { configurable: true, get: () => owner.state[key], set: value => { owner.state[key] = value; } });
   const methods = { ...owner };
@@ -371,7 +372,7 @@ test('Home sends the complete source readings through the shared WorkBuddy colla
     homeModulePreferencesApi: require('../../src/electron/renderer/homeModulePreferences'),
     enabledLimitProviderSet: () => new Set(['workbuddy']), hiddenHomeLimitProviderSet: () => new Set(),
     desktopLimitProviders: () => [{ id: 'workbuddy', label: 'WorkBuddy' }], desktopLimitRecords: () => members,
-  LIMIT_PROVIDERS: [], clientColors: {},
+  LIMIT_PROVIDERS: [], clientColors: {}, modelColors: {},
     limitProviderOrderApi: { orderedLimitProviders: () => [] },
     limitUsageItemsApi: { isLimitWindowHidden: () => false, hiddenUsageItemSet: () => new Set() },
     limitProviderPresentationApi: presentation,
